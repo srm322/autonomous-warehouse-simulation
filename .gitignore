@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Godot
+godot/.godot/
+godot/*.translation
+*.import.tmp
+
+# Logger output
+python/logger/out/
+*.sqlite
+*.db
+
+# Codesys (binary project and runtime artifacts stay local; plc/ holds exported source)
+*.project.bak
+*.~u
+*.opt
+*.bootinfo
+*.compileinfo
