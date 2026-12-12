@@ -515,3 +515,13 @@ def test_robot_fault_that_does_not_clear_returns_to_aborted(plant):
     plant.step(_RT + 0.05)
     assert plant.state == PackML.ABORTED
     assert plant.ir[IR.FIRST_FAULT] == Fault.ROBOT2_FAULT
+
+
+def test_second_hold_fault_does_not_replace_first(plant):
+    plant.run_to_execute()
+    plant.set(DI.LANE2_FULL, True)
+    plant.step(LANE_FULL_TIME + 0.05)
+    plant.set(DI.LANE1_FULL, True)
+    plant.step(LANE_FULL_TIME + 0.05)
+    assert plant.ir[IR.FIRST_FAULT] == Fault.LANE2_FULL
+    assert plant.fault_bit(Fault.LANE1_FULL)

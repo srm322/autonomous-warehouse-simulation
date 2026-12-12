@@ -154,7 +154,8 @@ class LineController:
         self.latched.add(fault)
         if fault in JAM_FAULTS:
             self.counters.jams += 1
-        if not self.first_fault or self.first_fault in HOLD_FAULTS:
+        # first-out: an abort fault may displace a hold fault, nothing else is replaced
+        if not self.first_fault or (self.first_fault in HOLD_FAULTS and fault not in HOLD_FAULTS):
             self.first_fault = int(fault)
 
     def _abort_conditions(self, di: int, now: float) -> set[Fault]:

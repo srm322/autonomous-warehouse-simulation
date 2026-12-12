@@ -180,6 +180,19 @@ Robot handshake (per cell):
 4. If `Rn_ENABLE` drops mid-cycle (stop, abort) the robot halts where it is and
    finishes the cycle when enabled again.
 
+How a single box is picked without disturbing its neighbours (modelled in the
+plant, following common practice for robotic pick stations):
+- The lanes behave as zero-pressure accumulation conveyors: queued boxes keep
+  a 0.15 m gap instead of pushing on each other.
+- The pick zone is held: the box under the robot stays on the lane (and keeps
+  `PE_LANEn_PICK` blocked) until the gripper closes, and the next box is not
+  released into the pick zone until the picked box is 0.6 m clear of the belt.
+- The robot approaches and leaves the pick and place points vertically, and
+  only swings at a travel height above the tallest queued box and the tallest
+  stack on the cart.
+- The vacuum pad (0.30 x 0.24 m) is smaller than the smallest box face, so it
+  only seals on the target box.
+
 Cart swap (per cell):
 - Capacity is 8 boxes at cell 1 (small boxes, 2 x 2 x 2) and 6 at cell 2
   (large boxes, 2 per layer x 3).

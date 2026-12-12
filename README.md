@@ -58,6 +58,12 @@ uv run pytest -q                            # tests
 ../scripts/test_godot.sh                    # headless Godot client test + plant autotest
 ```
 
+The plant autotest also checks every pair of boxes every physics frame (belts,
+robot grippers, cart stacks) with an oriented-box overlap test and fails if any
+two interpenetrate. For a longer stress run, `-- --soak=150` runs the line,
+takes the AMR fleet down after a third of the time so the lanes back up and the
+line holds, and exits non-zero on any overlap.
+
 ## Run the 3D plant (Windows)
 
 Start the mock in WSL (`scripts/run_mock.sh`), then open

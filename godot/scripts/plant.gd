@@ -24,6 +24,8 @@ const CellDO := IoMap.CellDO
 const BELT_SPEED := 1.2          # m/s
 const BELT_TOP := 0.85
 const BOX_GAP := 0.03
+const LANE_GAP := 0.15           # zero-pressure accumulation: boxes queue with a gap, no line pressure
+const PICK_CLEARANCE := 0.6      # picked box must be this far above the belt before the next one may enter
 const SPAWN_INTERVAL := 1.8
 const MAX_BOXES := 70
 const PUSHER_X := 3.5
@@ -102,8 +104,11 @@ class Box:
 	var track: int
 	var s: float
 	var stuck := false
+	var reserved := false   # robot has started a cycle for this box, gripper not closed yet
+	var pick_lane := -1     # lane a gripped box was taken from
 	var cell := 0
 	var push_from := Vector3.ZERO
+	var push_k := 0.0
 	var node: Node3D
 
 
@@ -162,6 +167,10 @@ var cam_goal: Array = []
 
 # headless verification: godot --headless -- --autotest
 var autotest := false
+var check_collisions := false
+var soak_len := 0.0             # --soak=N: run N s, take the AMR fleet down at N/3 so lanes back up
+var overlap_count := 0          # frames x pairs with interpenetrating boxes
+var overlap_pairs := {}         # "id-id" -> description, first seen
 var screenshot_path := ""
 var screenshot_after := 8.0
 
@@ -171,6 +180,10 @@ func _ready() -> void:
 	var host: String = args.get("host", IoMap.DEFAULT_HOST)
 	var port := int(args.get("port", IoMap.DEFAULT_PORT))
 	autotest = args.has("autotest")
+	soak_len = float(args.get("soak", 0.0))
+	check_collisions = autotest or soak_len > 0.0 or args.has("check-collisions")
+	if soak_len > 0.0:
+		args["autostart"] = "1"
 	screenshot_path = str(args.get("screenshot", ""))
 	screenshot_after = float(args.get("after", 8.0))
 	if args.has("camera"):
@@ -220,8 +233,12 @@ func _physics_process(dt: float) -> void:
 	_step_cells(dt)
 	_exchange_io()
 	_update_visuals(dt)
+	if check_collisions:
+		_check_overlaps()
 	if autotest:
 		_autotest_step()
+	if soak_len > 0.0:
+		_soak_step()
 	if screenshot_path != "" and sim_time > screenshot_after:
 		get_viewport().get_texture().get_image().save_png(screenshot_path)
 		print("Saved screenshot to ", screenshot_path)
@@ -283,25 +300,32 @@ func _move_pusher(dt: float) -> void:
 				b.track = Track.PUSH
 				b.push_from = _track_pos(Track.SORTER, b.s)
 	for b in boxes:
-		if b.track == Track.PUSH and pusher_ext >= 0.99 and _room_at_entry(Track.LANE1, b.length):
+		if b.track == Track.PUSH and b.push_k >= 0.99 and _room_at_entry(Track.LANE1, b.length):
 			b.track = Track.LANE1
 			b.s = b.length / 2.0 + 0.02
 
 
 func _move_boxes(dt: float) -> void:
 	for track in [Track.LANE1, Track.LANE2, Track.SORTER, Track.INFEED]:
-		var on_track := boxes.filter(func(x): return x.track == track)
+		# a box the robot has gripped stays an obstacle in the pick zone until it is lifted clear
+		var on_track := boxes.filter(func(x): return x.track == track or (x.track == Track.ROBOT and x.pick_lane == track and not _lifted_clear(x)))
 		on_track.sort_custom(func(p, q): return p.s > q.s)
 		var running := _motor_running(track)
 		var spec: Dictionary = TRACKS[track]
+		var gap := LANE_GAP if spec.next == -1 else BOX_GAP
 		var ahead: Box = null
 		for b: Box in on_track:
-			if running and not b.stuck:
+			if running and not b.stuck and b.track == track:
 				var target := b.s + BELT_SPEED * dt
 				if ahead != null:
-					target = minf(target, ahead.s - ahead.length / 2.0 - BOX_GAP - b.length / 2.0)
+					target = minf(target, ahead.s - ahead.length / 2.0 - gap - b.length / 2.0)
 				elif spec.next == -1:
 					target = minf(target, spec.length - b.length / 2.0)
+				else:
+					# collinear transfer: do not run into the tail of the last box handed over
+					var rear := _rear_on(spec.next)
+					if rear < INF:
+						target = minf(target, spec.length + rear - BOX_GAP - b.length / 2.0)
 				b.s = maxf(b.s, target)
 				if spec.next != -1 and b.s >= spec.length:
 					var nxt: int = spec.next
@@ -311,6 +335,19 @@ func _move_boxes(dt: float) -> void:
 					else:
 						b.s = spec.length
 			ahead = b
+
+
+func _lifted_clear(b: Box) -> bool:
+	return b.node.global_position.y - b.height / 2.0 > BELT_TOP + PICK_CLEARANCE
+
+
+## Rear edge (smallest s - length/2) of boxes on a track, INF if empty.
+func _rear_on(track: int) -> float:
+	var rear := INF
+	for b in boxes:
+		if b.track == track:
+			rear = minf(rear, b.s - b.length / 2.0)
+	return rear
 
 
 func _room_at_entry(track: int, length: float) -> bool:
@@ -341,6 +378,9 @@ func _spawn(dt: float) -> void:
 	b.track = Track.INFEED
 	b.s = length / 2.0
 	b.node = Look.make_box(mats, kind, b.length, b.width, b.height, b.id)
+	b.node.add_to_group("shipping_box")
+	b.node.set_meta("size", Vector3(b.length, b.height, b.width))
+	b.node.set_meta("id", b.id)
 	add_child(b.node)
 	boxes.append(b)
 
@@ -439,12 +479,17 @@ func _robot_take_box(n: int):
 	var spec: Dictionary = TRACKS[lane]
 	var best: Box = null
 	for b in boxes:
-		if b.track == lane and not b.stuck and b.s >= spec.length - b.length / 2.0 - 0.06:
+		if b.track == lane and not b.stuck and not b.reserved and b.s >= spec.length - b.length / 2.0 - 0.06:
 			if best == null or b.s > best.s:
 				best = b
 	if best != null:
-		best.track = Track.ROBOT
+		best.reserved = true  # stays on the lane (and keeps the pick eye blocked) until the gripper closes
 	return best
+
+
+func _robot_gripped(n: int, b: Box) -> void:
+	b.pick_lane = b.track
+	b.track = Track.ROBOT
 
 
 func _robot_place_slot(n: int, index: int):
@@ -484,6 +529,17 @@ func _robot_dropped(n: int, b: Box, floor_pos: Vector3) -> void:
 	tw.tween_property(b.node, "global_position", floor_pos + Vector3(0, b.height / 2.0, 0), 0.35).set_ease(Tween.EASE_IN).set_trans(Tween.TRANS_QUAD)
 	tw.parallel().tween_property(b.node, "rotation", Vector3(0.0, b.node.rotation.y + 0.6, 0.0), 0.35)
 	_log("Robot %d: vacuum lost, box %d dropped in the cell" % [n, b.id])
+
+
+## Highest surface in the cell the carried box must clear: the tallest box that
+## can sit queued on the lane, or the tallest stack on the cart.
+func _cell_clear_height(n: int) -> float:
+	var top := BELT_TOP + 0.5
+	var cart: Cart = cells[n]["cart"]
+	if cart != null:
+		for h in cart.heights:
+			top = maxf(top, cart.node.global_position.y + CART_DECK_TOP + h)
+	return top
 
 
 func _robot_cart_count(n: int) -> int:
@@ -908,9 +964,11 @@ func _build_cell(n: int) -> void:
 	robot.take_box = func(): return _robot_take_box(n)
 	robot.box_node_of = func(b): return b.node
 	robot.place_slot = func(i): return _robot_place_slot(n, i)
+	robot.on_gripped = func(b): _robot_gripped(n, b)
 	robot.on_placed = func(b, i): _robot_placed(n, b, i)
 	robot.on_dropped = func(b, p): _robot_dropped(n, b, p)
 	robot.cart_count = func(): return _robot_cart_count(n)
+	robot.clear_height = func(): return _cell_clear_height(n)
 	var amr := Amr.new()
 	add_child(amr)
 	amr.global_position = spec.park
@@ -1112,7 +1170,8 @@ func _update_visuals(dt: float) -> void:
 		match b.track:
 			Track.PUSH:
 				var lane_entry := _track_pos(Track.LANE1, b.length / 2.0 + 0.02)
-				b.node.position = b.push_from.lerp(lane_entry, pusher_ext) + Vector3(0, y, 0)
+				b.push_k = maxf(b.push_k, pusher_ext)
+				b.node.position = b.push_from.lerp(lane_entry, b.push_k) + Vector3(0, y, 0)
 			Track.INFEED, Track.SORTER, Track.LANE1, Track.LANE2:
 				b.node.position = _track_pos(b.track, b.s) + Vector3(0, y, 0)
 				b.node.rotation.y = -PI / 2.0 if b.track == Track.LANE1 else 0.0
@@ -1163,6 +1222,72 @@ func _update_hud() -> void:
 	lines.append("")
 	lines.append_array(event_log)
 	hud.text = "\n".join(PackedStringArray(lines))
+
+
+# ================================================== collision verification
+## Every box is a solid. Flags any two boxes (on belts, held by a robot, or
+## stacked on carts) whose volumes overlap by more than 1 cm.
+func _box_where(id: int) -> String:
+	for b in boxes:
+		if b.id == id:
+			return ["infeed", "sorter", "lane1", "lane2", "push", "robot", "dropped"][b.track]
+	return "cart"
+
+
+func _check_overlaps() -> void:
+	var nodes := get_tree().get_nodes_in_group("shipping_box")
+	var obbs: Array[Dictionary] = []
+	for node: Node3D in nodes:
+		if not node.is_inside_tree() or node.is_queued_for_deletion():
+			continue
+		var id: int = node.get_meta("id")
+		var dropped := boxes.any(func(x): return x.id == id and x.track == Track.DROPPED)
+		if dropped:
+			continue  # a dropped box is a fault scenario, it may land anywhere
+		var size: Vector3 = node.get_meta("size")
+		var basis := node.global_basis.orthonormalized()
+		var p := node.global_position
+		obbs.append({"id": id, "c": Vector2(p.x, p.z), "y0": p.y - size.y / 2.0, "y1": p.y + size.y / 2.0,
+			"ax": Vector2(basis.x.x, basis.x.z).normalized(), "az": Vector2(basis.z.x, basis.z.z).normalized(),
+			"hx": size.x / 2.0, "hz": size.z / 2.0})
+	for i in obbs.size():
+		for j in range(i + 1, obbs.size()):
+			if _obb_overlap(obbs[i], obbs[j], 0.01):
+				var ids := [obbs[i].id, obbs[j].id]
+				overlap_count += 1
+				var key := "%d-%d" % [mini(ids[0], ids[1]), maxi(ids[0], ids[1])]
+				if not overlap_pairs.has(key):
+					var desc := "t=%.2f box %d (%s) overlaps box %d (%s)" % [sim_time, ids[0], _box_where(ids[0]), ids[1], _box_where(ids[1])]
+					overlap_pairs[key] = desc
+					if overlap_pairs.size() <= 12:
+						print("OVERLAP ", desc)
+
+
+## Boxes only ever rotate about Y: separating-axis test on the XZ rectangles
+## plus a height-interval check. tol = allowed penetration per side.
+func _obb_overlap(a: Dictionary, b: Dictionary, tol: float) -> bool:
+	if a.y1 - tol <= b.y0 or b.y1 - tol <= a.y0:
+		return false
+	var d: Vector2 = b.c - a.c
+	for axis: Vector2 in [a.ax, a.az, b.ax, b.az]:
+		var ra: float = a.hx * absf(a.ax.dot(axis)) + a.hz * absf(a.az.dot(axis))
+		var rb: float = b.hx * absf(b.ax.dot(axis)) + b.hz * absf(b.az.dot(axis))
+		if absf(d.dot(axis)) >= ra + rb - tol:
+			return false
+	return true
+
+
+func _soak_step() -> void:
+	if not fleet_paused and sim_time > soak_len / 3.0:
+		fleet_paused = true
+		_log("SOAK: AMR fleet down, lanes will back up")
+	if sim_time > soak_len:
+		var held: bool = plc_ir[IR.PACKML_STATE] == IoMap.PackML.HELD
+		print("SOAK done: %.0f s, state %s (first fault %d), lane1=%d lane2=%d, boxes on line %d, overlapping pairs %d" % [
+			sim_time, IoMap.state_name(plc_ir[IR.PACKML_STATE]), plc_ir[IR.FIRST_FAULT], plc_ir[IR.LANE1_COUNT],
+			plc_ir[IR.LANE2_COUNT], boxes.size(), overlap_pairs.size()])
+		soak_len = 0.0
+		get_tree().quit(0 if overlap_pairs.is_empty() and held else 1)
 
 
 # ====================================================== headless autotest
@@ -1274,6 +1399,10 @@ func _autotest_step() -> void:
 
 
 func _autotest_end(ok: bool, why: String) -> void:
+	_at("collision check: %d overlapping pair(s), %d pair-frames" % [overlap_pairs.size(), overlap_count])
+	if ok and not overlap_pairs.is_empty():
+		ok = false
+		why = "boxes interpenetrated (see OVERLAP lines)"
 	_at("PASS" if ok else "FAIL: " + why)
 	autotest = false
 	get_tree().quit(0 if ok else 1)

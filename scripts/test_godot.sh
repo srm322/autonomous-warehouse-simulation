@@ -20,6 +20,6 @@ sleep 3
 
 "$GODOT" --headless --path "$GODOT_PROJECT" --import >/dev/null 2>&1 || true
 echo "== Modbus client test"
-"$GODOT" --headless --path "$GODOT_PROJECT" --script res://tests/test_modbus_client.gd -- --port="$PORT" | tr -d '\r' | grep -E "ok|FAIL|RESULT"
+timeout 120 "$GODOT" --headless --path "$GODOT_PROJECT" --script res://tests/test_modbus_client.gd -- --port="$PORT" | tr -d '\r' | grep -E "ok|FAIL|RESULT"
 echo "== Plant autotest"
-"$GODOT" --headless --path "$GODOT_PROJECT" -- --autotest --port="$PORT" | tr -d '\r' | grep -E "AUTOTEST|fault"
+timeout 300 "$GODOT" --headless --path "$GODOT_PROJECT" -- --autotest --port="$PORT" | tr -d '\r' | grep -E "AUTOTEST|fault|OVERLAP"

@@ -10,13 +10,14 @@ const Look := preload("res://scripts/look.gd")
 
 enum State { IDLE, CYCLE, DONE_WAIT, FAULT }
 
-const SHOULDER_H := 0.95
+const SHOULDER_H := 1.0
 const SHOULDER_OFF := 0.15
-const L1 := 1.05
-const L2 := 1.0
+const L1 := 1.3
+const L2 := 1.2
 const TOOL_LEN := 0.32
 const DONE_MIN := 0.15
 const SAFE_Y := 1.85
+const TRAVEL_MARGIN := 0.12  # clearance under the carried box at travel height
 
 var cell_id := 1
 var state := State.IDLE
@@ -30,9 +31,11 @@ var vacuum_fail_armed := false
 var take_box: Callable      # () -> Variant: box object at the pick position, removed from the lane, or null
 var box_node_of: Callable   # (box) -> Node3D
 var place_slot: Callable    # (index) -> Transform3D at the top of the target stack, or null if no cart/full
+var on_gripped: Callable    # (box) -> void: vacuum on, box now belongs to the robot
 var on_placed: Callable     # (box, index) -> void
 var on_dropped: Callable    # (box, floor_position) -> void
 var cart_count: Callable    # () -> int
+var clear_height: Callable  # () -> float: top of the tallest thing the carried box must pass over
 
 var tool := Vector3.ZERO    # tool tip, world space
 var _segments: Array = []   # [{to, time, action}]
@@ -141,20 +144,24 @@ func _start_cycle() -> void:
 	_place_index = cart_count.call()
 	var place_tf: Transform3D = slot  # origin = top of the stack where the box goes
 	var place_top := place_tf.origin + Vector3(0, box_h, 0)
-	_held_yaw_off = node.global_rotation.y - _yaw_of(_pick_point)
 	# box is gripped where it sits; it stays on the lane until the gripper closes
 	_held = null
 	_pending_box = box
 	_pending_target_yaw = place_tf.basis.get_euler().y
+	# Vertical approach and lift-off; the swing happens only at a travel height
+	# that keeps the carried box above every queued box and every cart stack.
+	var travel := maxf(maxf(_pick_point.y, place_top.y) + 0.3, float(clear_height.call()) + box_h + TRAVEL_MARGIN)
+	var above_pick := Vector3(_pick_point.x, travel, _pick_point.z)
+	var above_place := Vector3(place_top.x, travel, place_top.z)
 	_segments = [
-		{"to": _pick_point + Vector3(0, 0.45, 0), "time": 0.45},
-		{"to": _pick_point, "time": 0.28},
+		{"to": above_pick, "time": 0.45},
+		{"to": _pick_point, "time": 0.3},
 		{"to": _pick_point, "time": 0.15, "action": "grip"},
-		{"to": _pick_point + Vector3(0, 0.55, 0), "time": 0.3},
-		{"to": place_top + Vector3(0, 0.45, 0), "time": 0.7, "action": "carry"},
+		{"to": above_pick, "time": 0.3},
+		{"to": above_place, "time": 0.7, "action": "carry"},
 		{"to": place_top, "time": 0.3},
 		{"to": place_top, "time": 0.15, "action": "release"},
-		{"to": place_top + Vector3(0, 0.45, 0), "time": 0.25},
+		{"to": above_place, "time": 0.25},
 		{"to": _home, "time": 0.45},
 	]
 	_seg_from = tool
@@ -189,16 +196,19 @@ func _advance(dt: float) -> void:
 		var node: Node3D = box_node_of.call(_held)
 		var box_h: float = _held.height
 		node.global_position = tool - Vector3(0, box_h / 2.0, 0)
-		var yaw_target := _pending_target_yaw - _yaw_of(tool)
+		# Godot's rotation.y turns +X toward -Z, the opposite sense of _yaw_of(),
+		# so the box heading that follows the arm is -_yaw_of(tool) + offset.
+		var yaw_target := _pending_target_yaw + _yaw_of(tool)
 		var off := lerp_angle(_held_yaw_off, yaw_target, clampf(_seg_progress_to_place(), 0.0, 1.0))
-		node.global_rotation = Vector3(0, _yaw_of(tool) + off, 0)
+		node.global_rotation = Vector3(0, -_yaw_of(tool) + off, 0)
 	if k >= 1.0:
 		match action:
 			"grip":
 				_held = _pending_box
 				_pending_box = null
 				var node: Node3D = box_node_of.call(_held)
-				_held_yaw_off = node.global_rotation.y - _yaw_of(tool)
+				_held_yaw_off = node.global_rotation.y + _yaw_of(tool)
+				on_gripped.call(_held)
 			"release":
 				if _held != null:
 					on_placed.call(_held, _place_index)
