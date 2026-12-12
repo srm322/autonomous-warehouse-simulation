@@ -227,7 +227,10 @@ class LineController:
             elif start and not hold_active:
                 self._goto(PackML.EXECUTE, now)
         elif self.state == PackML.ABORTED:
-            if reset and not self._abort_conditions(di, now) and not any(jam_inputs.values()):
+            # Reset needs every abort condition gone. For a latched jam that means
+            # its own photo-eye is clear; boxes parked on other eyes are fine.
+            jam_still_blocked = any(jam_inputs[f] for f in self.latched if f in JAM_FAULTS)
+            if reset and not self._abort_conditions(di, now) and not jam_still_blocked:
                 self.latched.clear()
                 self.first_fault = 0
                 self._goto(PackML.RESETTING, now)

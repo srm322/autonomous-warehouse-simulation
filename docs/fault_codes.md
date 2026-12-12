@@ -4,7 +4,9 @@ Faults latch. `FIRST_FAULT` (IR2) holds the first fault that latched since the
 last reset (first-out), and `FAULT_BITS` (IR3) holds every latched fault.
 Reset (PB_RESET in Aborted) clears all latches, but only once every fault's
 condition is physically gone. If a condition is still present, reset is
-refused and the line stays Aborted.
+refused and the line stays Aborted. For a latched jam the condition is its
+own photo-eye being blocked; boxes that stopped on other photo-eyes when the
+line aborted do not block reset.
 
 | Code | Bit (IR3) | Name | Class | Detected when | Operator fix |
 |---|---|---|---|---|---|

@@ -56,3 +56,40 @@ def test_fault_codes_match_doc():
 
 def test_all_bits_fit_in_a_word():
     assert max(DI) < 16 and max(DO) < 16 and max(FAULT_BIT.values()) < 16
+
+
+# ---- Godot's copy of the map ------------------------------------------------
+
+GODOT_MAP = Path(__file__).resolve().parents[2] / "godot" / "scripts" / "io_map.gd"
+
+
+def _gd_enum(name: str) -> dict[str, int]:
+    text = GODOT_MAP.read_text()
+    body = re.search(rf"enum {name} \{{(.*?)\}}", text, re.S)
+    assert body, f"enum {name} missing from io_map.gd"
+    return {k: int(v) for k, v in re.findall(r"(\w+)\s*=\s*(\d+)", body.group(1))}
+
+
+def _gd_const(name: str) -> str:
+    m = re.search(rf"^const {name} := (.+)$", GODOT_MAP.read_text(), re.M)
+    assert m, f"const {name} missing from io_map.gd"
+    return m.group(1).strip()
+
+
+def test_godot_enums_match_python():
+    from mock_plc.io_map import BoxType
+
+    for name, enum in {"HR": HR, "IR": IR, "DI": DI, "DO": DO, "PackML": PackML, "BoxType": BoxType, "Fault": Fault}.items():
+        assert _gd_enum(name) == {m.name: m.value for m in enum}, name
+
+
+def test_godot_counts_and_fault_bits_match_python():
+    from mock_plc.io_map import DEFAULT_PORT, HR_COUNT, IR_COUNT, UNIT_ID
+
+    assert int(_gd_const("HR_COUNT")) == HR_COUNT
+    assert int(_gd_const("IR_COUNT")) == IR_COUNT
+    assert int(_gd_const("UNIT_ID")) == UNIT_ID
+    assert int(_gd_const("DEFAULT_PORT").split()[0]) == DEFAULT_PORT
+    body = re.search(r"const FAULT_BIT := \{(.*?)\}", GODOT_MAP.read_text(), re.S).group(1)
+    gd_bits = {int(k): int(v) for k, v in re.findall(r"(\d+):\s*(\d+)", body)}
+    assert gd_bits == {f.value: b for f, b in FAULT_BIT.items()}

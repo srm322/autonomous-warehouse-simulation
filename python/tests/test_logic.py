@@ -189,6 +189,18 @@ def test_jam_reset_refused_until_box_removed(plant):
     assert plant.state == PackML.RESETTING
 
 
+def test_reset_allowed_with_boxes_parked_on_eyes(plant):
+    """After an e-stop the belts stop wherever they are; a box sitting on a
+    photo-eye is not a jam and must not block reset."""
+    plant.run_to_execute()
+    plant.set(DI.PE_SCANNER, True)
+    plant.set(DI.ESTOP_OK, False)
+    plant.step()
+    plant.set(DI.ESTOP_OK, True)
+    plant.press(DI.PB_RESET)
+    assert plant.state == PackML.RESETTING
+
+
 def test_no_jam_while_stopped(plant):
     plant.set(DI.PE_INFEED, True)
     plant.step(JAM_TIME * 2)
