@@ -22,4 +22,4 @@ sleep 3
 echo "== Modbus client test"
 timeout 120 "$GODOT" --headless --path "$GODOT_PROJECT" --script res://tests/test_modbus_client.gd -- --port="$PORT" | tr -d '\r' | grep -E "ok|FAIL|RESULT"
 echo "== Plant autotest"
-timeout 300 "$GODOT" --headless --path "$GODOT_PROJECT" -- --autotest --port="$PORT" | tr -d '\r' | grep -E "AUTOTEST|fault|OVERLAP"
+timeout 300 "$GODOT" --headless --path "$GODOT_PROJECT" -- --autotest --port="$PORT" | tr -d '\r' | grep -E "AUTOTEST|fault|OVERLAP|WRONG|Merge"

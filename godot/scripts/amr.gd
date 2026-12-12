@@ -1,8 +1,11 @@
 ## AMR drive unit: drives under a cart, lifts it, carries it along a route.
 ##
-## The AMR and its fleet manager are vendor systems. The PLC only raises
-## CARTn_SWAP_REQ and watches CARTn_PRESENT; the routing here is the fleet
-## manager's job, not line control logic.
+## AMRs and their fleet manager are vendor systems. The PLC only raises
+## CARTn_SWAP_REQ and watches CARTn_PRESENT; routing, stockpiling and dock
+## hauling are the fleet's job, not line control logic.
+##
+## Work is a queue of tasks: move (path), lift (cart), lower, wait (seconds),
+## wait_until (Callable -> bool), call (Callable). Tasks may append more tasks.
 extends Node3D
 
 const Look := preload("res://scripts/look.gd")
@@ -17,19 +20,19 @@ var tasks: Array[Dictionary] = []
 var cargo: Node3D = null       # cart node being carried
 var _cargo_yaw := 0.0
 var _lift := 0.0
-var _wait := 0.0
 var _plate: MeshInstance3D
 var _led: MeshInstance3D
 var _mats: Dictionary
 var label := ""
 
 
-func setup(mats: Dictionary, name_text: String) -> void:
+## body_key: material for the body ("amr" orange = cell AMR, "amr_supply", "amr_dock").
+func setup(mats: Dictionary, name_text: String, body_key := "amr") -> void:
 	_mats = mats
 	label = name_text
-	Look.box(self, Vector3(0.82, 0.08, 0.82), Vector3(0, 0.06, 0), mats.amr_dark)    # skirt
-	Look.box(self, Vector3(0.78, 0.2, 0.78), Vector3(0, 0.2, 0), mats.amr)           # body
-	Look.box(self, Vector3(0.5, 0.012, 0.06), Vector3(0, 0.305, 0.3), mats.amr_dark)  # front marker
+	Look.box(self, Vector3(0.82, 0.08, 0.82), Vector3(0, 0.06, 0), mats.amr_dark)
+	Look.box(self, Vector3(0.78, 0.2, 0.78), Vector3(0, 0.2, 0), mats[body_key])
+	Look.box(self, Vector3(0.5, 0.012, 0.06), Vector3(0, 0.305, 0.3), mats.amr_dark)
 	_plate = Look.cyl(self, 0.3, 0.04, Vector3(0, 0.32, 0), mats.amr_dark, Vector3.ZERO, 28)
 	_led = Look.box(self, Vector3(0.8, 0.03, 0.02), Vector3(0, 0.13, 0.405), mats.blue)
 	for x in [-0.3, 0.3]:
@@ -52,16 +55,37 @@ func move(path: Array, note := "") -> void:
 	tasks.append({"type": "move", "path": path, "i": 0, "note": note})
 
 
-func lift(cart: Node3D, done := Callable()) -> void:
-	tasks.append({"type": "lift", "cart": cart, "done": done, "note": "lifting cart"})
+func lift(cart: Node3D, done := Callable(), note := "lifting cart") -> void:
+	tasks.append({"type": "lift", "cart": cart, "done": done, "note": note})
 
 
-func lower(done := Callable()) -> void:
-	tasks.append({"type": "lower", "done": done, "note": "lowering cart"})
+func lower(done := Callable(), note := "lowering cart") -> void:
+	tasks.append({"type": "lower", "done": done, "note": note})
 
 
 func wait(seconds: float, note := "waiting") -> void:
 	tasks.append({"type": "wait", "t": seconds, "note": note})
+
+
+func wait_until(cond: Callable, note := "waiting") -> void:
+	tasks.append({"type": "wait_until", "cond": cond, "note": note})
+
+
+func call_fn(fn: Callable, note := "") -> void:
+	tasks.append({"type": "call", "fn": fn, "note": note})
+
+
+## Take a cart already raised (used out of sight in the yard, where carts are loaded onto supply robots).
+func attach(cart: Node3D) -> void:
+	cargo = cart
+	_cargo_yaw = rotation.y
+	if cart.get_parent() != self:
+		if cart.get_parent() != null:
+			cart.reparent(self, false)
+		else:
+			add_child(cart)
+	_lift = 1.0
+	_sync_cargo()
 
 
 func step(dt: float) -> void:
@@ -115,7 +139,19 @@ func step(dt: float) -> void:
 			t.t -= dt
 			if t.t <= 0.0:
 				tasks.pop_front()
+		"wait_until":
+			var cond: Callable = t.cond
+			if cond.call():
+				tasks.pop_front()
+		"call":
+			tasks.pop_front()
+			var fn: Callable = t.fn
+			fn.call()
 	_plate.position.y = 0.32 + _lift * LIFT_HEIGHT
+	_sync_cargo()
+
+
+func _sync_cargo() -> void:
 	if cargo != null:
 		# the drive unit turns under the cart; the cart keeps its heading
 		cargo.global_position = Vector3(global_position.x, _lift * LIFT_HEIGHT, global_position.z)

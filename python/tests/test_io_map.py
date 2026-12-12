@@ -3,7 +3,7 @@
 import re
 from pathlib import Path
 
-from mock_plc.io_map import DI, DO, FAULT_BIT, HR, IR, CellDI, CellDO, Fault, PackML
+from mock_plc.io_map import DI, DO, FAULT_BIT, HR, IR, CellDI, CellDO, Fault, PackML, SortDI
 
 DOCS = Path(__file__).resolve().parents[2] / "docs"
 
@@ -48,6 +48,8 @@ def test_cell_bits_match_doc():
     ir12 = {k: v for k, v in _rows(text, "IR12").items() if "." in k}
     assert hr5 == {f"HR5.{b.value}": b.name for b in CellDI}
     assert ir12 == {f"IR12.{b.value}": b.name for b in CellDO}
+    hr6 = {k: v for k, v in _rows(text, "HR6").items() if "." in k}
+    assert hr6 == {f"HR6.{b.value}": b.name for b in SortDI}
 
 
 def test_packml_states_match_doc():
@@ -63,9 +65,9 @@ def test_fault_codes_match_doc():
 
 
 def test_all_bits_fit_in_a_word():
-    for bits in (DI, DO, CellDI, CellDO):
+    for bits in (DI, DO, CellDI, CellDO, SortDI):
         assert max(bits) < 16
-    assert max(FAULT_BIT.values()) < 16
+    assert max(FAULT_BIT.values()) < 32  # FAULT_BITS + FAULT_BITS2
 
 
 # ---- Godot's copy of the map ------------------------------------------------
@@ -89,7 +91,7 @@ def _gd_const(name: str) -> str:
 def test_godot_enums_match_python():
     from mock_plc.io_map import BoxType
 
-    enums = {"HR": HR, "IR": IR, "DI": DI, "DO": DO, "CellDI": CellDI, "CellDO": CellDO,
+    enums = {"HR": HR, "IR": IR, "DI": DI, "DO": DO, "CellDI": CellDI, "CellDO": CellDO, "SortDI": SortDI,
              "PackML": PackML, "BoxType": BoxType, "Fault": Fault}
     for name, enum in enums.items():
         assert _gd_enum(name) == {m.name: m.value for m in enum}, name

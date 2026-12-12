@@ -1,11 +1,12 @@
 ## Plant simulation: building, conveyors, boxes, sensors, robot cells, AMRs, docks.
 ##
 ## No line control logic lives here. Each physics tick the plant
-##   1. moves boxes on whichever belts the PLC is running,
+##   1. moves boxes on whichever belts the PLC is running and positions the
+##      pushers, singulation blades and merge transfer the PLC commands,
 ##   2. steps the robot controllers and the AMR fleet (vendor systems, see
 ##      docs/io_map.md "Robot cells and AMR carts"),
-##   3. writes sensor and cell status words to the PLC (FC16 HR0-5) and reads
-##      its outputs back (FC4 IR0-15).
+##   3. writes sensor and status words to the PLC (FC16 HR0-6) and reads its
+##      outputs back (FC4 IR0-17).
 extends Node3D
 
 const IoMap := preload("res://scripts/io_map.gd")
@@ -19,66 +20,96 @@ const IR := IoMap.IR
 const HR := IoMap.HR
 const CellDI := IoMap.CellDI
 const CellDO := IoMap.CellDO
+const SortDI := IoMap.SortDI
 
 # ----------------------------------------------------------------- tuning
-const BELT_SPEED := 1.2          # m/s
+const BELT_SPEED := 1.2          # m/s, all belts except the pick zones
+const PICK_SPEED := 2.4          # m/s, pick-zone conveyors run faster to open a gap at the blade
 const BELT_TOP := 0.85
 const BOX_GAP := 0.03
-const LANE_GAP := 0.15           # zero-pressure accumulation: boxes queue with a gap, no line pressure
-const PICK_CLEARANCE := 0.6      # picked box must be this far above the belt before the next one may enter
-const SPAWN_INTERVAL := 1.8
-const MAX_BOXES := 70
-const PUSHER_X := 3.5
+const SPAWN_INTERVAL := 2.0
+const MAX_BOXES := 80
 const PUSHER_STROKE_TIME := 0.25
 const BUTTON_HOLD := 0.25
 const PLC_WATCHDOG := 1.0
 const RANDOM_FAULT_MTBF := 150.0
 const CART_DECK_TOP := 0.48
-const BUFFER_REFILL_TIME := 4.0
+const PICK_CLEARANCE := 0.6
+const MERGE_S := 4.8             # where the loop rejoins the infeed (x = -6)
+const MERGE_WINDOW := [3.5, 5.4] # infeed span that must be clear to merge
+const MERGE_TIME := 0.5
+const SUPPLY_LOAD_TIME := 2.0    # supply robot takes on a new empty cart in the yard
 
-enum Track { INFEED, SORTER, LANE1, LANE2, PUSH, ROBOT, DROPPED }
+enum Track { INDUCT, INFEED, SORTER, LANE1, PICK1, LANE2, PICK2, RECIRC_A, RECIRC_B, RECIRC_C, PUSH, ROBOT, DROPPED }
+const TRACK_NAMES := ["induct", "infeed", "sorter", "lane1", "pick1", "lane2", "pick2", "recirc_a", "recirc_b", "recirc_c", "push", "robot", "dropped"]
+const BELTS := [Track.INDUCT, Track.INFEED, Track.SORTER, Track.LANE1, Track.PICK1, Track.LANE2, Track.PICK2, Track.RECIRC_A, Track.RECIRC_B, Track.RECIRC_C]
 const TRACKS := {
-	Track.INFEED: {"start": Vector3(-10, 0, 0), "dir": Vector3(1, 0, 0), "length": 8.0, "motor": DO.M_INFEED, "next": Track.SORTER},
+	Track.INDUCT: {"start": Vector3(-16, 0, 0), "dir": Vector3(1, 0, 0), "length": 5.2, "motor": DO.M_INDUCT, "next": Track.INFEED},
+	Track.INFEED: {"start": Vector3(-10.8, 0, 0), "dir": Vector3(1, 0, 0), "length": 8.8, "motor": DO.M_INFEED, "next": Track.SORTER},
 	Track.SORTER: {"start": Vector3(-2, 0, 0), "dir": Vector3(1, 0, 0), "length": 8.0, "motor": DO.M_SORTER, "next": Track.LANE2},
-	Track.LANE1: {"start": Vector3(PUSHER_X, 0, 0.55), "dir": Vector3(0, 0, 1), "length": 7.0, "motor": DO.M_LANE1, "next": -1},
-	Track.LANE2: {"start": Vector3(6, 0, 0), "dir": Vector3(1, 0, 0), "length": 7.0, "motor": DO.M_LANE2, "next": -1},
+	Track.LANE1: {"start": Vector3(3.5, 0, 0.55), "dir": Vector3(0, 0, 1), "length": 5.8, "motor": DO.M_LANE1, "next": Track.PICK1, "gate": 1},
+	Track.PICK1: {"start": Vector3(3.5, 0, 6.35), "dir": Vector3(0, 0, 1), "length": 1.2, "motor": DO.M_LANE1, "next": -1, "speed": PICK_SPEED},
+	Track.LANE2: {"start": Vector3(6, 0, 0), "dir": Vector3(1, 0, 0), "length": 5.8, "motor": DO.M_LANE2, "next": Track.PICK2, "gate": 2},
+	Track.PICK2: {"start": Vector3(11.8, 0, 0), "dir": Vector3(1, 0, 0), "length": 1.2, "motor": DO.M_LANE2, "next": -1, "speed": PICK_SPEED},
+	Track.RECIRC_A: {"start": Vector3(5.0, 0, -0.55), "dir": Vector3(0, 0, -1), "length": 2.05, "motor": DO.M_RECIRC, "next": Track.RECIRC_B},
+	Track.RECIRC_B: {"start": Vector3(5.0, 0, -2.6), "dir": Vector3(-1, 0, 0), "length": 11.0, "motor": DO.M_RECIRC, "next": Track.RECIRC_C},
+	Track.RECIRC_C: {"start": Vector3(-6.0, 0, -2.6), "dir": Vector3(0, 0, 1), "length": 2.0, "motor": DO.M_RECIRC, "next": -1},
 }
-const EYES := {
-	DI.PE_INFEED: [Track.INFEED, 6.5],
-	DI.PE_SCANNER: [Track.SORTER, 2.0],
-	DI.PE_DIVERTER: [Track.SORTER, 5.75],
-	DI.PE_LANE1_ENTRY: [Track.LANE1, 0.6],
-	DI.PE_LANE2_ENTRY: [Track.LANE2, 0.6],
-	DI.LANE1_FULL: [Track.LANE1, 1.3],
-	DI.LANE2_FULL: [Track.LANE2, 1.3],
-	DI.PE_LANE1_PICK: [Track.LANE1, 6.7],
-	DI.PE_LANE2_PICK: [Track.LANE2, 6.7],
-}
-const PUSHER_S := 5.5
+const BELT_NAMES := {Track.INDUCT: "INDUCT", Track.INFEED: "INFEED", Track.SORTER: "SORTER", Track.LANE1: "LANE 1  small",
+	Track.PICK1: "PICK ZONE 1", Track.LANE2: "LANE 2  large / no-read", Track.PICK2: "PICK ZONE 2", Track.RECIRC_B: "RECIRCULATION"}
 
-## Palletizing cells. Routes are the AMR fleet manager's paths.
+# Photo-eyes: [register word, bit, track, s]
+const W_DI := 0
+const W_SORT := 6
+const EYES := [
+	[W_DI, DI.PE_INFEED, Track.INFEED, 7.3],
+	[W_DI, DI.PE_SCANNER, Track.SORTER, 2.0],
+	[W_DI, DI.PE_DIVERTER, Track.SORTER, 5.75],
+	[W_SORT, SortDI.PE_DIVERTER2, Track.SORTER, 7.25],
+	[W_DI, DI.PE_LANE1_ENTRY, Track.LANE1, 0.6],
+	[W_DI, DI.PE_LANE2_ENTRY, Track.LANE2, 0.6],
+	[W_DI, DI.LANE1_FULL, Track.LANE1, 0.8],   # covers the landing zone: blocked = no room for another box
+	[W_DI, DI.LANE2_FULL, Track.LANE2, 0.8],
+	[W_DI, DI.PE_LANE1_PICK, Track.PICK1, 0.9],
+	[W_DI, DI.PE_LANE2_PICK, Track.PICK2, 0.9],
+	[W_SORT, SortDI.PE_RECIRC_ENTRY, Track.RECIRC_A, 0.6],
+	[W_SORT, SortDI.PE_RECIRC_FULL, Track.RECIRC_A, 1.4],
+	[W_SORT, SortDI.PE_MERGE, Track.RECIRC_C, 1.7],
+]
+
+# Pushers on the sorter: s = pusher centre, side = where the cylinder sits (-1: -z side pushing +z)
+const PUSHERS := [
+	{"s": 5.5, "side": -1.0, "dest": Track.LANE1, "out": DO.DIVERTER_EXTEND, "name": "PUSHER 1"},
+	{"s": 7.0, "side": 1.0, "dest": Track.RECIRC_A, "out": DO.DIVERTER2_EXTEND, "name": "PUSHER 2"},
+]
+
+## Palletizing cells, their empty-cart lanes, supply robots and docks. Routes are the fleet manager's paths.
 const CELLS := {
 	1: {
-		"lane": Track.LANE1, "capacity": IoMap.CART1_CAPACITY,
+		"accum": Track.LANE1, "lane": Track.PICK1, "capacity": IoMap.CART1_CAPACITY,
 		"robot": Vector3(1.9, 0, 7.3), "home_dir": Vector3(1, 0, 1),
 		"cart": Vector3(1.9, 0, 8.75), "park": Vector3(1.9, 0, 10.6),
-		"buffer": Vector3(15.0, 0, 8.6), "dock": Vector3(20.2, 0, 7.0),
-		"to_dock": [Vector3(1.9, 0, 10.6), Vector3(16.8, 0, 10.6), Vector3(16.8, 0, 7.0), Vector3(20.2, 0, 7.0)],
-		"to_buffer": [Vector3(16.8, 0, 7.0), Vector3(15.0, 0, 7.0), Vector3(15.0, 0, 8.6)],
-		"back": [Vector3(15.0, 0, 10.6), Vector3(1.9, 0, 10.6), Vector3(1.9, 0, 8.75)],
+		"to_staging": [Vector3(1.9, 0, 10.6), Vector3(16.8, 0, 10.6), Vector3(16.8, 0, 7.0)],
+		"staging": Vector3(18.2, 0, 7.0), "staging_back": Vector3(16.8, 0, 7.0),
+		"slots": [Vector3(12.6, 0, 8.8), Vector3(13.9, 0, 8.8), Vector3(15.2, 0, 8.8)],
+		"to_slots": [Vector3(16.8, 0, 10.6)], "cell_row": 10.6, "supply_row": 5.6,
+		"supply_home": Vector3(27.0, 0, 2.0), "supply_entry": [Vector3(17.8, 0, 2.0), Vector3(17.8, 0, 5.6)],
+		"tug_home": Vector3(26.0, 0, 7.0), "trailer_drop": Vector3(24.6, 0, 7.0),
 		"columns": [Vector2(-0.27, -0.27), Vector2(0.27, -0.27), Vector2(-0.27, 0.27), Vector2(0.27, 0.27)],
 		"fence": Rect2(0.3, 6.1, 4.2, 3.6),
 		"openings": [["n", 3.0, 4.0], ["s", 1.15, 2.65]],
 		"gate": ["w", 7.3, 8.5],
 	},
 	2: {
-		"lane": Track.LANE2, "capacity": IoMap.CART2_CAPACITY,
+		"accum": Track.LANE2, "lane": Track.PICK2, "capacity": IoMap.CART2_CAPACITY,
 		"robot": Vector3(12.75, 0, -1.45), "home_dir": Vector3(1, 0, 0),
 		"cart": Vector3(12.75, 0, -2.9), "park": Vector3(12.75, 0, -4.7),
-		"buffer": Vector3(15.0, 0, -6.3), "dock": Vector3(20.2, 0, -2.9),
-		"to_dock": [Vector3(12.75, 0, -4.7), Vector3(16.8, 0, -4.7), Vector3(16.8, 0, -2.9), Vector3(20.2, 0, -2.9)],
-		"to_buffer": [Vector3(16.8, 0, -2.9), Vector3(16.8, 0, -6.3), Vector3(15.0, 0, -6.3)],
-		"back": [Vector3(12.75, 0, -6.3), Vector3(12.75, 0, -4.7), Vector3(12.75, 0, -2.9)],
+		"to_staging": [Vector3(12.75, 0, -4.7), Vector3(16.8, 0, -4.7), Vector3(16.8, 0, -2.9)],
+		"staging": Vector3(18.2, 0, -2.9), "staging_back": Vector3(16.8, 0, -2.9),
+		"slots": [Vector3(12.6, 0, -6.3), Vector3(13.9, 0, -6.3), Vector3(15.2, 0, -6.3)],
+		"to_slots": [Vector3(16.8, 0, -4.7)], "cell_row": -4.7, "supply_row": -7.45,
+		"supply_home": Vector3(14.0, 0, -15.0), "supply_entry": [Vector3(14.0, 0, -7.45)],
+		"tug_home": Vector3(26.0, 0, -2.9), "trailer_drop": Vector3(24.6, 0, -2.9),
 		"columns": [Vector2(0, -0.31), Vector2(0, 0.31)],
 		"fence": Rect2(11.2, -3.9, 3.2, 4.65),
 		"openings": [["w", -0.5, 0.5], ["n", 12.0, 13.5]],
@@ -87,11 +118,11 @@ const CELLS := {
 }
 
 const CAMERAS := {
-	KEY_F1: [Vector3(4.5, 0, 1.5), 27.0, -0.45, -0.78],
-	KEY_F2: [Vector3(-1.0, 1.0, 0.5), 9.0, -0.35, -0.45],
-	KEY_F3: [Vector3(2.4, 0.8, 8.0), 8.5, -0.9, -0.55],
-	KEY_F4: [Vector3(12.8, 1.0, -1.8), 7.5, -0.85, -0.5],
-	KEY_F5: [Vector3(17.0, 1.0, 2.0), 13.0, -1.15, -0.42],
+	KEY_F1: [Vector3(4.5, 0, 1.5), 30.0, -0.45, -0.8],
+	KEY_F2: [Vector3(-1.0, 1.0, 0.0), 10.0, -0.35, -0.5],
+	KEY_F3: [Vector3(2.6, 0.8, 7.6), 8.5, -0.9, -0.55],
+	KEY_F4: [Vector3(12.6, 0.8, -1.6), 8.5, -0.5, -0.55],
+	KEY_F5: [Vector3(18.0, 1.0, 2.0), 15.0, -1.2, -0.5],
 }
 
 
@@ -104,11 +135,14 @@ class Box:
 	var track: int
 	var s: float
 	var stuck := false
-	var reserved := false   # robot has started a cycle for this box, gripper not closed yet
-	var pick_lane := -1     # lane a gripped box was taken from
+	var reserved := false
+	var pick_lane := -1
 	var cell := 0
 	var push_from := Vector3.ZERO
+	var push_dest := -1
 	var push_k := 0.0
+	var merge_from := Vector3.ZERO
+	var merge_k := 1.0
 	var node: Node3D
 
 
@@ -138,39 +172,50 @@ var estop_pressed := false
 var button_until := {DI.PB_START: 0.0, DI.PB_STOP: 0.0, DI.PB_RESET: 0.0}
 var ol_infeed := false
 var ol_sorter := false
-var diverter_stuck := false
+var pusher_stuck := false
 var jam_armed := false
 var random_faults := false
 var fleet_paused := false
-var pusher_ext := 0.0
+var pusher_ext: Array[float] = [0.0, 0.0]
+var gate_up := {1: true, 2: true}
 var sim_time := 0.0
 var event_log: Array[String] = []
-var carts_shipped_plant := 0
+var carts_loaded := 0
+var double_releases := 0
 
-## per cell runtime: robot, amr, cart, buffer_cart, gate_closed, job, gate_pivot, gate_sign
+## per cell runtime: robot, amr, cart, gate_closed, job, gate_pivot, gate_sign,
+## slots [{pos, cart, incoming}], supply, tug, staging
 var cells := {}
 
 # visuals
-var eye_beams := {}
+var eye_beams: Array = []
 var motor_leds := {}
 var belt_mats := {}
 var lamp_meshes := {}
-var pusher_plate: Node3D
+var pusher_plates: Array[Node3D] = []
+var blades := {}
+var merge_plate: Node3D
 var hud: Label
 var help_panel: Control
 var camera: Camera3D
 var cam_target := Vector3(4.5, 0, 1.5)
-var cam_dist := 27.0
+var cam_dist := 30.0
 var cam_yaw := -0.45
-var cam_pitch := -0.78
+var cam_pitch := -0.8
 var cam_goal: Array = []
 
-# headless verification: godot --headless -- --autotest
+# verification / logging options (see README)
 var autotest := false
 var check_collisions := false
-var soak_len := 0.0             # --soak=N: run N s, take the AMR fleet down at N/3 so lanes back up
-var overlap_count := 0          # frames x pairs with interpenetrating boxes
-var overlap_pairs := {}         # "id-id" -> description, first seen
+var overlap_count := 0
+var overlap_pairs := {}
+var status_every := 0.0
+var snapshot_every := 0.0
+var snapshot_dir := ""
+var _next_status := 0.0
+var _next_snapshot := 0.0
+var soak_len := 0.0
+var soak_saw_suspend := false
 var screenshot_path := ""
 var screenshot_after := 8.0
 
@@ -180,16 +225,19 @@ func _ready() -> void:
 	var host: String = args.get("host", IoMap.DEFAULT_HOST)
 	var port := int(args.get("port", IoMap.DEFAULT_PORT))
 	autotest = args.has("autotest")
+	status_every = float(args.get("status-every", 0.0))
+	snapshot_every = float(args.get("snapshot-every", 0.0))
+	snapshot_dir = str(args.get("snapshot-dir", ""))
+	_next_status = status_every
+	_next_snapshot = snapshot_every
 	soak_len = float(args.get("soak", 0.0))
 	check_collisions = autotest or soak_len > 0.0 or args.has("check-collisions")
-	if soak_len > 0.0:
-		args["autostart"] = "1"
 	screenshot_path = str(args.get("screenshot", ""))
 	screenshot_after = float(args.get("after", 8.0))
 	if args.has("camera"):
 		var keys := [KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5]
 		_set_camera(CAMERAS[keys[clampi(int(args["camera"]) - 1, 0, 4)]], true)
-	if args.has("autostart"):
+	if args.has("autostart") or soak_len > 0.0:
 		get_tree().create_timer(1.0).timeout.connect(func(): press(DI.PB_RESET))
 		get_tree().create_timer(2.6).timeout.connect(func(): press(DI.PB_START))
 	client = ModbusClient.new(host, port, IoMap.UNIT_ID)
@@ -227,7 +275,9 @@ func _physics_process(dt: float) -> void:
 	client.poll()
 	_update_outputs()
 	_random_faults(dt)
-	_move_pusher(dt)
+	_move_pushers(dt)
+	_update_gates()
+	_update_merge(dt)
 	_move_boxes(dt)
 	_spawn(dt)
 	_step_cells(dt)
@@ -235,10 +285,22 @@ func _physics_process(dt: float) -> void:
 	_update_visuals(dt)
 	if check_collisions:
 		_check_overlaps()
+		for n in CELLS:
+			var in_zone := boxes.filter(func(x): return x.track == CELLS[n].lane).size()
+			if in_zone > 1:
+				double_releases += 1
 	if autotest:
 		_autotest_step()
 	if soak_len > 0.0:
 		_soak_step()
+	if status_every > 0.0 and sim_time >= _next_status:
+		_next_status += status_every
+		_print_status()
+	if snapshot_every > 0.0 and snapshot_dir != "" and sim_time >= _next_snapshot:
+		_next_snapshot += snapshot_every
+		var path := "%s/snap_%04d.png" % [snapshot_dir, int(sim_time)]
+		get_viewport().get_texture().get_image().save_png(path)
+		print("SNAPSHOT ", path)
 	if screenshot_path != "" and sim_time > screenshot_after:
 		get_viewport().get_texture().get_image().save_png(screenshot_path)
 		print("Saved screenshot to ", screenshot_path)
@@ -254,7 +316,7 @@ func _cell_out(n: int, cell1_bit: int) -> bool:
 	return IoMap.bit(cell_do, cell1_bit + IoMap.CELL_BIT_OFFSET[n])
 
 
-## Plant-side watchdog: drives and robots drop out when the PLC stops talking.
+## Plant-side watchdog: drives, blades and robots drop out when the PLC stops talking.
 func _update_outputs() -> void:
 	var hb: int = plc_ir[IR.PLC_HEARTBEAT]
 	if hb != plc_hb_last:
@@ -263,6 +325,10 @@ func _update_outputs() -> void:
 	plc_alive = client.is_online() and not comms_cut and sim_time - plc_hb_changed_at < PLC_WATCHDOG
 	outputs = plc_ir[IR.PLC_DO] if plc_alive else 0
 	cell_do = plc_ir[IR.CELL_DO] if plc_alive else 0
+
+
+func _speed(track: int) -> float:
+	return float(TRACKS[track].get("speed", BELT_SPEED))
 
 
 func _motor_running(track: int) -> bool:
@@ -290,44 +356,101 @@ func _random_faults(dt: float) -> void:
 				_arm_vacuum_fault()
 
 
-func _move_pusher(dt: float) -> void:
-	var cmd := _out(DO.DIVERTER_EXTEND) and not diverter_stuck
+# ---------------------------------------------------------- pushers, gates, merge
+func _move_pushers(dt: float) -> void:
 	var step := dt / PUSHER_STROKE_TIME
-	pusher_ext = clampf(pusher_ext + (step if cmd else -step), 0.0, 1.0)
-	if pusher_ext > 0.1:
+	for i in PUSHERS.size():
+		var p: Dictionary = PUSHERS[i]
+		var cmd := _out(p.out) and not (i == 0 and pusher_stuck)
+		pusher_ext[i] = clampf(pusher_ext[i] + (step if cmd else -step), 0.0, 1.0)
+		if pusher_ext[i] > 0.1:
+			for b in boxes:
+				if b.track == Track.SORTER and absf(b.s - p.s) < 0.45 and not b.stuck:
+					b.track = Track.PUSH
+					b.push_from = _track_pos(Track.SORTER, b.s)
+					b.push_dest = p.dest
+					b.push_k = 0.0
 		for b in boxes:
-			if b.track == Track.SORTER and absf(b.s - PUSHER_S) < 0.45 and not b.stuck:
-				b.track = Track.PUSH
-				b.push_from = _track_pos(Track.SORTER, b.s)
+			if b.track == Track.PUSH and b.push_dest == p.dest:
+				b.push_k = maxf(b.push_k, pusher_ext[i])
+				if b.push_k >= 0.99 and _room_at_entry(p.dest, b.length):
+					b.track = p.dest
+					b.s = b.length / 2.0 + 0.02
+
+
+## A box is over the blade line between a lane and its pick zone.
+func _gate_spanned(n: int) -> bool:
+	var accum: int = CELLS[n].accum
+	var pick: int = CELLS[n].lane
+	var length: float = TRACKS[accum].length
 	for b in boxes:
-		if b.track == Track.PUSH and b.push_k >= 0.99 and _room_at_entry(Track.LANE1, b.length):
-			b.track = Track.LANE1
-			b.s = b.length / 2.0 + 0.02
+		if b.track == accum and b.s + b.length / 2.0 > length + 0.005:
+			return true
+		if b.track == pick and b.s - b.length / 2.0 < -0.005:
+			return true
+	return false
 
 
+func _update_gates() -> void:
+	for n in CELLS:
+		if _cell_out(n, CellDO.GATE1_RELEASE):
+			gate_up[n] = false
+		elif not gate_up[n] and not _gate_spanned(n):
+			gate_up[n] = true  # blade can only rise into an empty gap
+
+
+## Plant side of the merge: the transfer only moves when commanded and the infeed window is clear.
+func _merge_window_clear() -> bool:
+	for b in boxes:
+		if b.track == Track.INFEED and b.s + b.length / 2.0 > MERGE_WINDOW[0] and b.s - b.length / 2.0 < MERGE_WINDOW[1]:
+			return false
+	return true
+
+
+func _update_merge(dt: float) -> void:
+	for b in boxes:
+		if b.merge_k < 1.0:
+			b.merge_k = minf(1.0, b.merge_k + dt / MERGE_TIME)
+	if not _out(DO.MERGE_RELEASE) or not _motor_running(Track.INFEED) or not _merge_window_clear():
+		return
+	var spec: Dictionary = TRACKS[Track.RECIRC_C]
+	for b in boxes:
+		if b.track == Track.RECIRC_C and b.s >= spec.length - b.length / 2.0 - 0.05:
+			b.merge_from = b.node.position
+			b.merge_k = 0.0
+			b.track = Track.INFEED
+			b.s = MERGE_S
+			_log("Merge: box %d rejoins the infeed" % b.id)
+			return
+
+
+# ------------------------------------------------------------------ belts
 func _move_boxes(dt: float) -> void:
-	for track in [Track.LANE1, Track.LANE2, Track.SORTER, Track.INFEED]:
+	for track in [Track.PICK1, Track.PICK2, Track.LANE1, Track.LANE2, Track.RECIRC_C, Track.RECIRC_B, Track.RECIRC_A, Track.SORTER, Track.INFEED, Track.INDUCT]:
 		# a box the robot has gripped stays an obstacle in the pick zone until it is lifted clear
-		var on_track := boxes.filter(func(x): return x.track == track or (x.track == Track.ROBOT and x.pick_lane == track and not _lifted_clear(x)))
+		# fixed obstacles that are not riding this belt any more but still physically on it:
+		# a gripped box still being lifted out of the pick zone, a box half-way through a push
+		var on_track := boxes.filter(func(x): return x.track == track or _obstacle_on(x, track))
 		on_track.sort_custom(func(p, q): return p.s > q.s)
 		var running := _motor_running(track)
 		var spec: Dictionary = TRACKS[track]
-		var gap := LANE_GAP if spec.next == -1 else BOX_GAP
+		var gated: bool = spec.has("gate") and gate_up[spec.gate]
 		var ahead: Box = null
 		for b: Box in on_track:
 			if running and not b.stuck and b.track == track:
-				var target := b.s + BELT_SPEED * dt
+				var target := b.s + _speed(track) * dt
 				if ahead != null:
-					target = minf(target, ahead.s - ahead.length / 2.0 - gap - b.length / 2.0)
-				elif spec.next == -1:
-					target = minf(target, spec.length - b.length / 2.0)
+					target = minf(target, ahead.s - ahead.length / 2.0 - BOX_GAP - b.length / 2.0)
+				elif spec.next == -1 or gated:
+					target = minf(target, spec.length - b.length / 2.0)  # end stop or raised blade
 				else:
-					# collinear transfer: do not run into the tail of the last box handed over
 					var rear := _rear_on(spec.next)
 					if rear < INF:
+						if _perpendicular(track, spec.next):
+							rear -= 0.45  # at a 90-degree transfer the box ahead must clear this belt's width first
 						target = minf(target, spec.length + rear - BOX_GAP - b.length / 2.0)
 				b.s = maxf(b.s, target)
-				if spec.next != -1 and b.s >= spec.length:
+				if spec.next != -1 and not gated and b.s >= spec.length:
 					var nxt: int = spec.next
 					if _motor_running(nxt) and _room_at_entry(nxt, b.length):
 						b.track = nxt
@@ -337,15 +460,24 @@ func _move_boxes(dt: float) -> void:
 			ahead = b
 
 
+func _obstacle_on(x: Box, track: int) -> bool:
+	if x.track == Track.ROBOT and x.pick_lane == track and not _lifted_clear(x):
+		return true
+	return x.track == Track.PUSH and track == Track.SORTER and x.push_k < 0.75
+
+
+func _perpendicular(a: int, b: int) -> bool:
+	return absf((TRACKS[a].dir as Vector3).dot(TRACKS[b].dir)) < 0.5
+
+
 func _lifted_clear(b: Box) -> bool:
 	return b.node.global_position.y - b.height / 2.0 > BELT_TOP + PICK_CLEARANCE
 
 
-## Rear edge (smallest s - length/2) of boxes on a track, INF if empty.
 func _rear_on(track: int) -> float:
 	var rear := INF
 	for b in boxes:
-		if b.track == track:
+		if b.track == track or _obstacle_on(b, track):
 			rear = minf(rear, b.s - b.length / 2.0)
 	return rear
 
@@ -359,13 +491,13 @@ func _room_at_entry(track: int, length: float) -> bool:
 
 func _spawn(dt: float) -> void:
 	spawn_timer -= dt
-	if spawn_timer > 0.0 or not _motor_running(Track.INFEED) or boxes.size() >= MAX_BOXES:
+	if spawn_timer > 0.0 or not _motor_running(Track.INDUCT) or boxes.size() >= MAX_BOXES:
 		return
 	var r := randf()
 	var kind: int = IoMap.BoxType.SMALL if r < 0.45 else (IoMap.BoxType.LARGE if r < 0.9 else IoMap.BoxType.NONE)
 	var small := kind == IoMap.BoxType.SMALL or (kind == IoMap.BoxType.NONE and randf() < 0.5)
 	var length := 0.5 if small else 0.8
-	if not _room_at_entry(Track.INFEED, length):
+	if not _room_at_entry(Track.INDUCT, length):
 		return
 	spawn_timer = SPAWN_INTERVAL
 	var b := Box.new()
@@ -375,7 +507,7 @@ func _spawn(dt: float) -> void:
 	b.length = length
 	b.width = 0.5 if small else 0.6
 	b.height = 0.35 if small else 0.5
-	b.track = Track.INFEED
+	b.track = Track.INDUCT
 	b.s = length / 2.0
 	b.node = Look.make_box(mats, kind, b.length, b.width, b.height, b.id)
 	b.node.add_to_group("shipping_box")
@@ -390,15 +522,22 @@ func _remove_box(b: Box) -> void:
 	boxes.erase(b)
 
 
-func _eye_blocked(bit: int) -> Box:
-	var spec: Array = EYES[bit]
+func _eye_blocked(i: int) -> Box:
+	var e: Array = EYES[i]
 	for b in boxes:
-		if b.track == spec[0] and absf(b.s - spec[1]) < b.length / 2.0:
+		if b.track == e[2] and absf(b.s - e[3]) < b.length / 2.0:
 			return b
 	return null
 
 
-# ============================================================ robot cells
+func _eye_index(word: int, bit: int) -> int:
+	for i in EYES.size():
+		if EYES[i][0] == word and EYES[i][1] == bit:
+			return i
+	return -1
+
+
+# ============================================================ robot cells and fleet
 func _step_cells(dt: float) -> void:
 	for n in cells:
 		var c: Dictionary = cells[n]
@@ -408,12 +547,11 @@ func _step_cells(dt: float) -> void:
 		robot.reset_cmd = _cell_out(n, CellDO.R1_RESET)
 		robot.gate_closed = c["gate_closed"]
 		robot.step(dt, _dropped_in_cell(n))
-		# AMR fleet manager: answer a swap request with a full swap job
-		var amr = c["amr"]
-		amr.paused = fleet_paused
-		if _cell_out(n, CellDO.CART1_SWAP_REQ) and not c["job"] and amr.idle() and c["cart"] != null and c["buffer_cart"] != null:
-			_start_swap_job(n)
-		amr.step(dt)
+		for key in ["amr", "supply", "tug"]:
+			c[key].paused = fleet_paused
+		_fleet_dispatch(n)
+		for key in ["amr", "supply", "tug"]:
+			c[key].step(dt)
 		var pivot: Node3D = c["gate_pivot"]
 		var target: float = (0.0 if c["gate_closed"] else 1.4) * float(c["gate_sign"])
 		pivot.rotation.y = move_toward(pivot.rotation.y, target, dt * 2.5)
@@ -423,45 +561,115 @@ func _dropped_in_cell(n: int) -> bool:
 	return boxes.any(func(x): return x.track == Track.DROPPED and x.cell == n)
 
 
+## Fleet manager: cell AMR answers swap requests, supply robot keeps the empty lane stocked,
+## dock robot hauls full carts from staging into the trailer.
+func _fleet_dispatch(n: int) -> void:
+	if fleet_paused:
+		return
+	var c: Dictionary = cells[n]
+	if _cell_out(n, CellDO.CART1_SWAP_REQ) and not c["job"] and c["amr"].idle() and c["cart"] != null:
+		_start_swap_job(n)
+	var supply = c["supply"]
+	if supply.idle() and supply.cargo != null:
+		for slot: Dictionary in c["slots"]:
+			if slot["cart"] == null and not slot["incoming"]:
+				_start_supply_job(n, slot)
+				break
+	var tug = c["tug"]
+	if tug.idle() and c["staging"] != null:
+		_start_tug_job(n)
+
+
 func _start_swap_job(n: int) -> void:
 	var c: Dictionary = cells[n]
 	var spec: Dictionary = CELLS[n]
 	var amr = c["amr"]
 	var full: Cart = c["cart"]
-	var empty: Cart = c["buffer_cart"]
 	c["job"] = true
-	_log("AMR %d: swap request from cell %d, fetching full cart" % [n, n])
+	_log("AMR %d: swap request from cell %d, taking the full cart to dock %d" % [n, n, n])
 	amr.move([spec.cart], "to full cart")
 	amr.lift(full.node, func(): c["cart"] = null)
-	amr.move(spec.to_dock, "to dock %d" % n)
-	amr.lower(func(_node): _ship(full, n))
-	amr.move(spec.to_buffer, "to empty cart")
-	amr.lift(empty.node, func(): _take_buffer_cart(n))
-	amr.move(spec.back, "delivering empty cart")
-	amr.lower(func(_node): _deliver_cart(n, empty))
+	amr.move(spec.to_staging, "to dock %d" % n)
+	amr.wait_until(func(): return c["staging"] == null, "waiting for dock staging")
+	amr.move([spec.staging], "into dock staging")
+	amr.lower(func(_node): c["staging"] = full)
+	amr.move([spec.staging_back], "leaving dock")
+	amr.wait_until(func(): return c["slots"].any(func(s): return s["cart"] != null and not s["taken"]), "waiting for an empty cart")
+	amr.call_fn(func(): _plan_fetch_empty(n), "to empty-cart lane")
+
+
+func _plan_fetch_empty(n: int) -> void:
+	var c: Dictionary = cells[n]
+	var spec: Dictionary = CELLS[n]
+	var amr = c["amr"]
+	var slot: Dictionary = {}
+	for s: Dictionary in c["slots"]:
+		if s["cart"] != null and not s["taken"]:
+			slot = s
+			break
+	slot["taken"] = true
+	var p: Vector3 = slot["pos"]
+	var row: float = spec.cell_row
+	var empty: Cart = slot["cart"]
+	amr.move(spec.to_slots + [Vector3(p.x, 0, row), p], "to empty-cart lane")
+	amr.lift(empty.node, func():
+		slot["cart"] = null
+		slot["taken"] = false)
+	amr.move([Vector3(p.x, 0, row), spec.park, spec.cart], "delivering empty cart")
+	amr.lower(func(_node):
+		c["cart"] = empty
+		c["job"] = false
+		_log("AMR %d: empty cart in place at cell %d" % [n, n]))
 	amr.move([spec.park], "parking")
 
 
-func _take_buffer_cart(n: int) -> void:
-	cells[n]["buffer_cart"] = null
-	get_tree().create_timer(BUFFER_REFILL_TIME, false).timeout.connect(func(): cells[n]["buffer_cart"] = _make_cart(CELLS[n].buffer))
+func _start_supply_job(n: int, slot: Dictionary) -> void:
+	var c: Dictionary = cells[n]
+	var spec: Dictionary = CELLS[n]
+	var supply = c["supply"]
+	var cart_node: Node3D = supply.cargo
+	var cart: Cart = cart_node.get_meta("cart")
+	slot["incoming"] = true
+	var p: Vector3 = slot["pos"]
+	var row: float = spec.supply_row
+	var path_in: Array = spec.supply_entry.duplicate()
+	path_in.append_array([Vector3(p.x, 0, row), p])
+	var path_out: Array = [Vector3(p.x, 0, row)]
+	var back: Array = spec.supply_entry.duplicate()
+	back.reverse()
+	path_out.append_array(back)
+	path_out.append(spec.supply_home)
+	supply.move(path_in, "bringing an empty cart")
+	supply.lower(func(_node):
+		slot["cart"] = cart
+		slot["incoming"] = false)
+	supply.move(path_out, "back to the yard")
+	supply.wait(SUPPLY_LOAD_TIME, "loading empty cart in the yard")
+	supply.call_fn(func(): supply.attach(_make_cart(spec.supply_home).node), "")
 
 
-func _deliver_cart(n: int, cart: Cart) -> void:
-	cells[n]["cart"] = cart
-	cells[n]["job"] = false
-	_log("AMR %d: empty cart in place at cell %d" % [n, n])
+func _start_tug_job(n: int) -> void:
+	var c: Dictionary = cells[n]
+	var spec: Dictionary = CELLS[n]
+	var tug = c["tug"]
+	var cart: Cart = c["staging"]
+	tug.move([spec.staging], "collecting full cart")
+	tug.lift(cart.node, func(): c["staging"] = null)
+	tug.move([spec.trailer_drop], "loading trailer")
+	tug.lower(func(_node): _load_trailer(cart, n))
+	tug.move([spec.tug_home], "in trailer")
 
 
-func _ship(cart: Cart, n: int) -> void:
-	carts_shipped_plant += 1
-	_log("AMR %d: cart with %d boxes loaded into trailer at dock %d" % [n, cart.count, n])
+func _load_trailer(cart: Cart, n: int) -> void:
+	carts_loaded += 1
+	_log("Dock %d: cart with %d boxes loaded onto the truck" % [n, cart.count])
 	cart.node.queue_free()
 
 
 func _make_cart(pos: Vector3) -> Cart:
 	var cart := Cart.new()
 	cart.node = Node3D.new()
+	cart.node.set_meta("cart", cart)
 	add_child(cart.node)
 	cart.node.global_position = pos
 	Look.box(cart.node, Vector3(1.2, 0.04, 1.2), Vector3(0, CART_DECK_TOP - 0.02, 0), mats.cart_deck)
@@ -483,11 +691,11 @@ func _robot_take_box(n: int):
 			if best == null or b.s > best.s:
 				best = b
 	if best != null:
-		best.reserved = true  # stays on the lane (and keeps the pick eye blocked) until the gripper closes
+		best.reserved = true
 	return best
 
 
-func _robot_gripped(n: int, b: Box) -> void:
+func _robot_gripped(_n: int, b: Box) -> void:
 	b.pick_lane = b.track
 	b.track = Track.ROBOT
 
@@ -531,8 +739,11 @@ func _robot_dropped(n: int, b: Box, floor_pos: Vector3) -> void:
 	_log("Robot %d: vacuum lost, box %d dropped in the cell" % [n, b.id])
 
 
-## Highest surface in the cell the carried box must clear: the tallest box that
-## can sit queued on the lane, or the tallest stack on the cart.
+func _robot_cart_count(n: int) -> int:
+	var cart: Cart = cells[n]["cart"]
+	return cart.count if cart != null else 0
+
+
 func _cell_clear_height(n: int) -> float:
 	var top := BELT_TOP + 0.5
 	var cart: Cart = cells[n]["cart"]
@@ -540,11 +751,6 @@ func _cell_clear_height(n: int) -> float:
 		for h in cart.heights:
 			top = maxf(top, cart.node.global_position.y + CART_DECK_TOP + h)
 	return top
-
-
-func _robot_cart_count(n: int) -> int:
-	var cart: Cart = cells[n]["cart"]
-	return cart.count if cart != null else 0
 
 
 func _arm_vacuum_fault() -> void:
@@ -556,16 +762,20 @@ func _arm_vacuum_fault() -> void:
 # ================================================================ Modbus I/O
 func _exchange_io() -> void:
 	if jam_armed:
-		var at_scanner := _eye_blocked(DI.PE_SCANNER)
+		var at_scanner := _eye_blocked(_eye_index(W_DI, DI.PE_SCANNER))
 		if at_scanner != null:
 			at_scanner.stuck = true
 			jam_armed = false
 			_log("Injected jam: box %d stuck at scanner" % at_scanner.id)
 
 	var di := 0
-	for bit in EYES:
-		if _eye_blocked(bit) != null:
-			di |= 1 << bit
+	var sdi := 0
+	for i in EYES.size():
+		if _eye_blocked(i) != null:
+			if EYES[i][0] == W_DI:
+				di |= 1 << EYES[i][1]
+			else:
+				sdi |= 1 << EYES[i][1]
 	if not estop_pressed:
 		di |= 1 << DI.ESTOP_OK
 	for bit in button_until:
@@ -575,8 +785,12 @@ func _exchange_io() -> void:
 		di |= 1 << DI.OL_INFEED
 	if ol_sorter:
 		di |= 1 << DI.OL_SORTER
-	if pusher_ext >= 0.95:
+	if pusher_ext[0] >= 0.95:
 		di |= 1 << DI.DIVERTER_EXTENDED
+	if pusher_ext[1] >= 0.95:
+		sdi |= 1 << SortDI.DIVERTER2_EXTENDED
+	if not _merge_window_clear():
+		sdi |= 1 << SortDI.PE_MERGE_ZONE
 
 	var cdi := 0
 	for n in cells:
@@ -590,19 +804,23 @@ func _exchange_io() -> void:
 			CellDI.R1_FAULT: robot.fault_bit(),
 			CellDI.CELL1_GATE_CLOSED: c["gate_closed"],
 			CellDI.CART1_PRESENT: c["cart"] != null,
+			CellDI.PE_GATE1: _gate_spanned(n),
 		}
 		for bit in bits:
 			if bits[bit]:
 				cdi |= 1 << (bit + off)
 
-	var scanned := _eye_blocked(DI.PE_SCANNER)
+	var scanned := _eye_blocked(_eye_index(W_DI, DI.PE_SCANNER))
 	plant_hb = (plant_hb + 1) & 0xFFFF
-	var hr := [0, 0, 0, 0, 0, 0]
+	var hr := []
+	hr.resize(IoMap.HR_COUNT)
+	hr.fill(0)
 	hr[HR.PLANT_DI] = di
 	hr[HR.BOX_TYPE] = scanned.kind if scanned != null else 0
 	hr[HR.BOX_ID] = scanned.id if scanned != null else 0
 	hr[HR.PLANT_HEARTBEAT] = plant_hb
 	hr[HR.CELL_DI] = cdi
+	hr[HR.SORT_DI] = sdi
 
 	if comms_cut or not client.is_online():
 		return
@@ -679,20 +897,14 @@ func _unhandled_input(event: InputEvent) -> void:
 				ol_sorter = false
 				_log("Overload relays reset")
 			KEY_D:
-				diverter_stuck = not diverter_stuck
-				_log("Pusher %s" % ("STUCK (will not extend)" if diverter_stuck else "freed"))
+				pusher_stuck = not pusher_stuck
+				_log("Pusher 1 %s" % ("STUCK (will not extend)" if pusher_stuck else "freed"))
 			KEY_V: _arm_vacuum_fault()
 			KEY_G: toggle_gate(1)
 			KEY_B: toggle_gate(2)
 			KEY_A:
 				fleet_paused = not fleet_paused
 				_log("AMR fleet %s" % ("PAUSED (fleet outage)" if fleet_paused else "resumed"))
-			KEY_1, KEY_2:
-				var track := Track.LANE1 if event.keycode == KEY_1 else Track.LANE2
-				var lane := boxes.filter(func(x): return x.track == track)
-				for b in lane:
-					_remove_box(b)
-				_log("Emptied lane %s (%d boxes)" % ["1" if track == Track.LANE1 else "2", lane.size()])
 			KEY_N:
 				comms_cut = not comms_cut
 				if comms_cut:
@@ -720,7 +932,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			cam_dist = maxf(3.0, cam_dist * 0.9)
 		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
 			cam_goal = []
-			cam_dist = minf(45.0, cam_dist * 1.1)
+			cam_dist = minf(60.0, cam_dist * 1.1)
 
 
 func _set_camera(preset: Array, instant: bool) -> void:
@@ -737,7 +949,7 @@ func _build_world() -> void:
 	var env := WorldEnvironment.new()
 	var e := Environment.new()
 	e.background_mode = Environment.BG_COLOR
-	e.background_color = Color(0.11, 0.12, 0.14)
+	e.background_color = Color(0.015, 0.015, 0.02)
 	e.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
 	e.ambient_light_color = Color(0.78, 0.80, 0.85)
 	e.ambient_light_energy = 0.55
@@ -754,15 +966,17 @@ func _build_world() -> void:
 	sun.light_energy = 0.75
 	sun.light_color = Color(1.0, 0.97, 0.92)
 	sun.shadow_enabled = true
-	sun.directional_shadow_max_distance = 60.0
+	sun.directional_shadow_max_distance = 70.0
 	add_child(sun)
 
 	_build_building()
-	for track in [Track.INFEED, Track.SORTER, Track.LANE1, Track.LANE2]:
+	for track in BELTS:
 		_build_conveyor(track)
 	_build_eyes()
 	_build_scanner()
-	_build_pusher()
+	_build_pushers()
+	_build_gates()
+	_build_merge()
 	for n in CELLS:
 		_build_cell(n)
 	_build_docks()
@@ -771,7 +985,7 @@ func _build_world() -> void:
 
 	camera = Camera3D.new()
 	camera.fov = 55
-	camera.far = 200
+	camera.far = 250
 	add_child(camera)
 	_place_camera()
 	get_viewport().physics_object_picking = true
@@ -783,11 +997,15 @@ func _build_building() -> void:
 	var z0 := -8.0
 	var z1 := 12.8
 	Look.box(self, Vector3(x1 - x0, 0.1, z1 - z0), Vector3((x0 + x1) / 2.0, -0.05, (z0 + z1) / 2.0), mats.concrete)
+	# the yard outside: dark asphalt fading into the night
+	Look.box(self, Vector3(14, 0.1, 30), Vector3(x1 + 7.15, -0.06, 2.0), mats.asphalt)
+	Look.box(self, Vector3(26, 0.1, 12), Vector3(19.0, -0.06, z0 - 6.15), mats.asphalt)
+	Look.box(self, Vector3(9, 0.1, 10), Vector3(x0 - 4.65, -0.06, 0.0), mats.asphalt)
 	var h := 7.0
-	Look.box(self, Vector3(x1 - x0, h, 0.3), Vector3((x0 + x1) / 2.0, h / 2.0, z0 - 0.15), mats.wall)
+	_wall_along_x(z0 - 0.15, x0, x1, h, [[13.2, 14.8, 2.5]])
 	Look.box(self, Vector3(x1 - x0, 1.0, 0.32), Vector3((x0 + x1) / 2.0, 0.5, z0 - 0.15), mats.wall_trim)
-	_wall_with_openings(x0 - 0.15, z0, z1, h, [[-0.75, 0.75, 1.9]], true)
-	_wall_with_openings(x1 + 0.15, z0, z1, h, [[5.6, 8.4, 3.4], [-4.3, -1.5, 3.4]], false)
+	_wall_along_z(x0 - 0.15, z0, z1, h, [[-0.75, 0.75, 1.9]], true)
+	_wall_along_z(x1 + 0.15, z0, z1, h, [[5.6, 8.4, 3.4], [1.2, 2.8, 2.5], [-4.3, -1.5, 3.4]], false)
 	for p in [Vector2(-6, -7.6), Vector2(2, -7.6), Vector2(10, -7.6), Vector2(18.6, -7.6), Vector2(9, 5), Vector2(-6, 6.5)]:
 		Look.box(self, Vector3(0.32, h, 0.32), Vector3(p.x, h / 2.0, p.y), mats.frame)
 		Look.box(self, Vector3(0.42, 1.2, 0.42), Vector3(p.x, 0.6, p.y), mats.yellow)
@@ -816,33 +1034,52 @@ func _build_building() -> void:
 						if (i * 7 + k * 3 + int(lvl)) % 5 != 0:
 							var sz := Vector3(0.7, 0.55 + 0.1 * ((i + k) % 3), 0.9)
 							Look.box(self, sz, Vector3(rx + 0.5 + k * 0.85, lvl + 0.06 + sz.y / 2.0, -7.2), cb[(i + k) % 3])
-	# floor markings: walkway, cell borders, AMR paths
+	# floor markings: walkway, cell borders, AMR paths, empty-cart lanes
 	_floor_line(Vector3(-10.5, 0, 12.0), Vector3(18.9, 0, 12.0), mats.line_yellow, 0.1)
 	_floor_line(Vector3(-10.5, 0, 11.4), Vector3(18.9, 0, 11.4), mats.line_yellow, 0.1)
 	for n in CELLS:
 		var spec: Dictionary = CELLS[n]
-		var path: Array = [spec.park, spec.cart]
-		path.append_array(spec.to_dock)
-		path.append_array(spec.to_buffer)
-		path.append_array(spec.back)
+		var path: Array = [spec.cart]
+		path.append_array(spec.to_staging)
+		path.append(spec.staging)
 		for i in path.size() - 1:
 			_floor_line(path[i], path[i + 1], mats.line_white, 0.05)
-		var r: Rect2 = spec.fence
-		var corners := [Vector3(r.position.x - 0.15, 0, r.position.y - 0.15), Vector3(r.end.x + 0.15, 0, r.position.y - 0.15),
-			Vector3(r.end.x + 0.15, 0, r.end.y + 0.15), Vector3(r.position.x - 0.15, 0, r.end.y + 0.15)]
+		for slot: Vector3 in spec.slots:
+			var r := Rect2(slot.x - 0.7, slot.z - 0.7, 1.4, 1.4)
+			var cs := [Vector3(r.position.x, 0, r.position.y), Vector3(r.end.x, 0, r.position.y), Vector3(r.end.x, 0, r.end.y), Vector3(r.position.x, 0, r.end.y)]
+			for i in 4:
+				_floor_line(cs[i], cs[(i + 1) % 4], mats.line_green, 0.05)
+		var fr: Rect2 = spec.fence
+		var corners := [Vector3(fr.position.x - 0.15, 0, fr.position.y - 0.15), Vector3(fr.end.x + 0.15, 0, fr.position.y - 0.15),
+			Vector3(fr.end.x + 0.15, 0, fr.end.y + 0.15), Vector3(fr.position.x - 0.15, 0, fr.end.y + 0.15)]
 		for i in 4:
 			_floor_line(corners[i], corners[(i + 1) % 4], mats.line_yellow, 0.08)
-	var sign1 := Look.label3d(self, "INBOUND", Vector3(-10.5, 2.6, 0), 96, false)
-	sign1.rotation.y = PI / 2.0
-	var sign2 := Look.label3d(self, "OUTBOUND DOCK 1", Vector3(19.0, 4.0, 7.0), 80, false)
-	sign2.rotation.y = -PI / 2.0
-	var sign3 := Look.label3d(self, "OUTBOUND DOCK 2", Vector3(19.0, 4.0, -2.9), 80, false)
-	sign3.rotation.y = -PI / 2.0
-	Look.label3d(self, "SORT LINE A", Vector3(0, 5.5, -7.7), 140, false)
+		Look.label3d(self, "EMPTY CARTS %d" % n, spec.slots[1] + Vector3(0, 1.4, 0), 40)
+	var s1 := Look.label3d(self, "INBOUND", Vector3(-10.5, 2.6, 0), 96, false)
+	s1.rotation.y = PI / 2.0
+	var s2 := Look.label3d(self, "OUTBOUND DOCK 1", Vector3(19.0, 4.0, 7.0), 80, false)
+	s2.rotation.y = -PI / 2.0
+	var s3 := Look.label3d(self, "OUTBOUND DOCK 2", Vector3(19.0, 4.0, -2.9), 80, false)
+	s3.rotation.y = -PI / 2.0
+	var s4 := Look.label3d(self, "CART RETURN", Vector3(19.0, 3.0, 2.0), 64, false)
+	s4.rotation.y = -PI / 2.0
+	Look.label3d(self, "CART RETURN", Vector3(14.0, 3.0, -7.8), 64, false)
+	Look.label3d(self, "SORT LINE A", Vector3(-2, 5.5, -7.7), 140, false)
 
 
-func _wall_with_openings(x: float, z0: float, z1: float, h: float, openings: Array, west: bool) -> void:
-	# openings: [z_from, z_to, height]
+## Wall along X at a fixed z. openings: [x_from, x_to, height]
+func _wall_along_x(z: float, x0: float, x1: float, h: float, openings: Array) -> void:
+	var x := x0
+	for o in openings:
+		if o[0] > x:
+			Look.box(self, Vector3(o[0] - x, h, 0.3), Vector3((x + o[0]) / 2.0, h / 2.0, z), mats.wall)
+		Look.box(self, Vector3(o[1] - o[0], h - o[2], 0.3), Vector3((o[0] + o[1]) / 2.0, o[2] + (h - o[2]) / 2.0, z), mats.wall)
+		x = o[1]
+	Look.box(self, Vector3(x1 - x, h, 0.3), Vector3((x + x1) / 2.0, h / 2.0, z), mats.wall)
+
+
+## Wall along Z at a fixed x. openings: [z_from, z_to, height]
+func _wall_along_z(x: float, z0: float, z1: float, h: float, openings: Array, west: bool) -> void:
 	var cuts := openings.duplicate()
 	cuts.sort_custom(func(p, q): return p[0] < q[0])
 	var z := z0
@@ -853,7 +1090,6 @@ func _wall_with_openings(x: float, z0: float, z1: float, h: float, openings: Arr
 		z = o[1]
 	Look.box(self, Vector3(0.3, h, z1 - z), Vector3(x, h / 2.0, (z + z1) / 2.0), mats.wall)
 	if west:
-		# strip curtain over the inbound opening
 		var o: Array = openings[0]
 		var zz: float = o[0] + 0.1
 		while zz < o[1]:
@@ -872,65 +1108,73 @@ func _track_pos(track: int, s: float) -> Vector3:
 	return spec.start + spec.dir * s
 
 
+func _track_yaw(track: int) -> float:
+	var d: Vector3 = TRACKS[track].dir
+	return atan2(-d.z, d.x)
+
+
 func _build_conveyor(track: int) -> void:
 	var spec: Dictionary = TRACKS[track]
 	var length: float = spec.length
-	var along_x: bool = spec.dir.x != 0.0
 	var root := Node3D.new()
 	root.position = spec.start
-	if not along_x:
-		root.rotation.y = -PI / 2.0  # local +X follows the track
+	root.rotation.y = _track_yaw(track)  # local +X follows the track
 	add_child(root)
 	var w := 0.9
+	var pick := spec.has("speed")
 	for side in [-1, 1]:
 		Look.box(root, Vector3(length, 0.16, 0.05), Vector3(length / 2.0, BELT_TOP - 0.06, side * (w / 2.0 + 0.03)), mats.frame)
 		Look.cyl(root, 0.012, length, Vector3(length / 2.0, BELT_TOP + 0.12, side * (w / 2.0 + 0.04)), mats.steel, Vector3(0, 0, PI / 2.0), 8)
-		var px := 0.4
-		while px < length:
-			Look.box(root, Vector3(0.025, 0.12, 0.025), Vector3(px, BELT_TOP + 0.06, side * (w / 2.0 + 0.04)), mats.steel)
-			px += 1.6
-	var belt := MeshInstance3D.new()
-	var plane := PlaneMesh.new()
-	plane.size = Vector2(length, w)
-	belt.mesh = plane
-	belt.position = Vector3(length / 2.0, BELT_TOP, 0)
-	var bm := Look.belt_material(length)
-	belt.material_override = bm
-	belt_mats[track] = bm
-	root.add_child(belt)
-	Look.box(root, Vector3(length, 0.05, w), Vector3(length / 2.0, BELT_TOP - 0.035, 0), mats.steel_dark)
-	for x in [0.0, length]:
-		Look.cyl(root, 0.06, w, Vector3(x, BELT_TOP - 0.06, 0), mats.roller, Vector3(PI / 2.0, 0, 0), 14)
-	var lx := 0.5
+	if pick:
+		# pick zones are powered roller conveyors: visible rollers, no belt
+		var rx := 0.06
+		while rx < length:
+			Look.cyl(root, 0.035, w, Vector3(rx, BELT_TOP - 0.035, 0), mats.pick_rollers, Vector3(PI / 2.0, 0, 0), 10)
+			rx += 0.09
+		belt_mats[track] = null
+	else:
+		var belt := MeshInstance3D.new()
+		var plane := PlaneMesh.new()
+		plane.size = Vector2(length, w)
+		belt.mesh = plane
+		belt.position = Vector3(length / 2.0, BELT_TOP, 0)
+		var bm := Look.belt_material(length)
+		belt.material_override = bm
+		belt_mats[track] = bm
+		root.add_child(belt)
+		Look.box(root, Vector3(length, 0.05, w), Vector3(length / 2.0, BELT_TOP - 0.035, 0), mats.steel_dark)
+		for x in [0.0, length]:
+			Look.cyl(root, 0.06, w, Vector3(x, BELT_TOP - 0.06, 0), mats.roller, Vector3(PI / 2.0, 0, 0), 14)
+	var lx := 0.5 if length > 1.0 else length / 2.0
 	while lx < length:
 		for side in [-1, 1]:
 			Look.box(root, Vector3(0.06, BELT_TOP - 0.14, 0.06), Vector3(lx, (BELT_TOP - 0.14) / 2.0, side * w / 2.0), mats.frame)
 			Look.box(root, Vector3(0.16, 0.015, 0.16), Vector3(lx, 0.008, side * w / 2.0), mats.steel)
 		Look.box(root, Vector3(0.04, 0.04, w), Vector3(lx, 0.25, 0), mats.frame)
 		lx += 1.7
-	var dx := length - 0.35
+	var dx := length - 0.35 if length > 1.0 else length / 2.0
 	Look.box(root, Vector3(0.28, 0.26, 0.24), Vector3(dx, BELT_TOP - 0.3, -(w / 2.0 + 0.18)), mats.gearbox)
 	Look.cyl(root, 0.11, 0.38, Vector3(dx, BELT_TOP - 0.3, -(w / 2.0 + 0.5)), mats.motor, Vector3(PI / 2.0, 0, 0))
 	motor_leds[track] = Look.box(root, Vector3(0.06, 0.06, 0.02), Vector3(dx, BELT_TOP - 0.12, -(w / 2.0 + 0.31)), mats.lamp_off)
 	if spec.next == -1:
 		Look.box(root, Vector3(0.08, 0.3, w), Vector3(length + 0.04, BELT_TOP + 0.15, 0), mats.yellow)
-	var names := {Track.INFEED: "INFEED", Track.SORTER: "SORTER", Track.LANE1: "LANE 1  small", Track.LANE2: "LANE 2  large / no-read"}
-	Look.label3d(root, names[track], Vector3(1.4, 1.5, -0.9), 56)
+	if BELT_NAMES.has(track):
+		Look.label3d(root, BELT_NAMES[track], Vector3(minf(1.4, length / 2.0), 1.5, -0.9), 48 if pick else 56)
 
 
 func _build_eyes() -> void:
-	for bit in EYES:
-		var spec: Array = EYES[bit]
-		var p := _track_pos(spec[0], spec[1])
-		var along_x: bool = TRACKS[spec[0]].dir.x != 0.0
-		var across := Vector3(0, 0, 1) if along_x else Vector3(1, 0, 0)
+	for i in EYES.size():
+		var e: Array = EYES[i]
+		var p := _track_pos(e[2], e[3])
+		var d: Vector3 = TRACKS[e[2]].dir
+		var across := Vector3(-d.z, 0, d.x)
 		var y := BELT_TOP + 0.13
 		var beam := Look.box(self, Vector3(0.012, 0.012, 1.0), Vector3.ZERO, mats.beam_ok)
 		Look.place_link(beam, p - across * 0.5 + Vector3(0, y, 0), p + across * 0.5 + Vector3(0, y, 0))
-		eye_beams[bit] = beam
+		eye_beams.append(beam)
 		Look.box(self, Vector3(0.07, 0.11, 0.07), p - across * 0.53 + Vector3(0, y, 0), mats.black)
 		Look.box(self, Vector3(0.05, 0.05, 0.05), p - across * 0.53 + Vector3(0, y + 0.08, 0), mats.yellow)
-		Look.box(self, Vector3(0.06, 0.08, 0.02 if along_x else 0.06), p + across * 0.52 + Vector3(0, y, 0), mats.red)
+		Look.box(self, Vector3(0.05, 0.08, 0.05), p + across * 0.52 + Vector3(0, y, 0), mats.red)
 
 
 func _build_scanner() -> void:
@@ -942,17 +1186,44 @@ func _build_scanner() -> void:
 	Look.label3d(self, "SCANNER", p + Vector3(0, BELT_TOP + 1.5, 0), 52)
 
 
-func _build_pusher() -> void:
-	var base := Vector3(PUSHER_X, BELT_TOP + 0.18, -0.95)
-	Look.box(self, Vector3(0.5, 0.3, 0.5), base, mats.steel_dark)
-	Look.box(self, Vector3(0.25, 0.5, 0.25), base - Vector3(0, 0.4, 0), mats.frame)
-	Look.cyl(self, 0.07, 0.5, base + Vector3(0, 0, 0.35), mats.steel, Vector3(PI / 2.0, 0, 0))
-	pusher_plate = Node3D.new()
-	pusher_plate.position = Vector3(PUSHER_X, BELT_TOP + 0.2, -0.55)
-	add_child(pusher_plate)
-	Look.box(pusher_plate, Vector3(0.9, 0.32, 0.05), Vector3.ZERO, mats.yellow)
-	Look.cyl(pusher_plate, 0.025, 0.6, Vector3(0, 0, -0.3), mats.roller, Vector3(PI / 2.0, 0, 0), 8)
-	Look.label3d(self, "PUSHER", base + Vector3(0, 0.8, 0), 44)
+func _build_pushers() -> void:
+	for p: Dictionary in PUSHERS:
+		var x: float = _track_pos(Track.SORTER, p.s).x
+		var side: float = p.side
+		var base := Vector3(x, BELT_TOP + 0.18, side * 0.95)
+		Look.box(self, Vector3(0.5, 0.3, 0.5), base, mats.steel_dark)
+		Look.box(self, Vector3(0.25, 0.5, 0.25), base - Vector3(0, 0.4, 0), mats.frame)
+		Look.cyl(self, 0.07, 0.5, base - Vector3(0, 0, side * 0.35), mats.steel, Vector3(PI / 2.0, 0, 0))
+		var plate := Node3D.new()
+		plate.position = Vector3(x, BELT_TOP + 0.2, side * 0.55)
+		add_child(plate)
+		Look.box(plate, Vector3(0.9, 0.32, 0.05), Vector3.ZERO, mats.yellow)
+		Look.cyl(plate, 0.025, 0.6, Vector3(0, 0, side * 0.3), mats.roller, Vector3(PI / 2.0, 0, 0), 8)
+		pusher_plates.append(plate)
+		Look.label3d(self, p.name, base + Vector3(0, 0.8, 0), 40)
+
+
+func _build_gates() -> void:
+	for n in CELLS:
+		var accum: int = CELLS[n].accum
+		var p := _track_pos(accum, TRACKS[accum].length)
+		var d: Vector3 = TRACKS[accum].dir
+		var across := Vector3(-d.z, 0, d.x)
+		var blade := Node3D.new()
+		blade.position = p + Vector3(0, BELT_TOP + 0.07, 0)
+		blade.rotation.y = _track_yaw(accum)
+		add_child(blade)
+		Look.box(blade, Vector3(0.025, 0.14, 0.86), Vector3(0, 0, 0), mats.blade)
+		blades[n] = blade
+		for s in [-1, 1]:
+			Look.box(self, Vector3(0.08, 0.35, 0.08), p + across * (s * 0.5) + Vector3(0, BELT_TOP - 0.1, 0), mats.steel_dark)
+		Look.label3d(self, "SINGULATION GATE", p + Vector3(0, 1.25, 0) + across * 0.9, 34)
+
+
+func _build_merge() -> void:
+	var p := Vector3(-6.0, BELT_TOP - 0.03, -0.55)
+	merge_plate = Look.box(self, Vector3(0.9, 0.04, 0.5), p, mats.blade)
+	Look.label3d(self, "MERGE", p + Vector3(0, 1.2, -0.4), 40)
 
 
 func _build_cell(n: int) -> void:
@@ -972,15 +1243,27 @@ func _build_cell(n: int) -> void:
 	var amr := Amr.new()
 	add_child(amr)
 	amr.global_position = spec.park
-	amr.setup(mats, "AMR %d" % n)
+	amr.setup(mats, "AMR %d" % n, "amr")
+	var supply := Amr.new()
+	add_child(supply)
+	supply.global_position = spec.supply_home
+	supply.setup(mats, "Supply %d" % n, "amr_supply")
+	supply.attach(_make_cart(spec.supply_home).node)
+	var tug := Amr.new()
+	add_child(tug)
+	tug.global_position = spec.tug_home
+	tug.rotation.y = -PI / 2.0
+	tug.setup(mats, "Dock %d" % n, "amr_dock")
+	var slots: Array = []
+	for pos: Vector3 in spec.slots:
+		slots.append({"pos": pos, "cart": _make_cart(pos), "incoming": false, "taken": false})
 	var c := {
-		"robot": robot, "amr": amr, "cart": _make_cart(spec.cart), "buffer_cart": _make_cart(spec.buffer),
-		"gate_closed": true, "job": false, "gate_pivot": null, "gate_sign": 1.0,
+		"robot": robot, "amr": amr, "supply": supply, "tug": tug, "cart": _make_cart(spec.cart),
+		"slots": slots, "staging": null, "gate_closed": true, "job": false, "gate_pivot": null, "gate_sign": 1.0,
 	}
 	cells[n] = c
 	_build_fence(n, c)
 	Look.label3d(self, "ROBOT CELL %d" % n, spec.robot + Vector3(0, 3.0, 0), 44)
-	Look.label3d(self, "empty carts", spec.buffer + Vector3(0, 1.6, 0), 40)
 
 
 func _build_fence(n: int, c: Dictionary) -> void:
@@ -1071,6 +1354,11 @@ func _build_docks() -> void:
 			Look.box(self, Vector3(0.12, 3.4, 0.12), Vector3(x - 0.2, 1.7, z + side * 1.45), mats.yellow)
 		Look.box(self, Vector3(1.0, 0.03, 2.3), Vector3(x + 0.2, 0.015, z), mats.steel)
 		Look.box(self, Vector3(0.1, 0.08, 0.3), Vector3(x - 0.2, 3.6, z - 1.7), mats.green)
+		# staging spot inside the door
+		var st := Vector3(18.2, 0, z)
+		var cs := [st + Vector3(-0.7, 0, -0.7), st + Vector3(0.7, 0, -0.7), st + Vector3(0.7, 0, 0.7), st + Vector3(-0.7, 0, 0.7)]
+		for i in 4:
+			_floor_line(cs[i], cs[(i + 1) % 4], mats.line_yellow, 0.05)
 
 
 func _build_panel() -> void:
@@ -1134,9 +1422,9 @@ func _build_hud() -> void:
 S start  X stop  R reset  E e-stop        F1-F5 camera views
 J jam box at scanner     C clear stuck/dropped boxes
 O trip motor overload    K reset overload relays
-D stick/free pusher      V robot vacuum loss (drops box)
+D stick/free pusher 1    V robot vacuum loss (drops box)
 G / B open/close cell 1 / 2 gate        A pause AMR fleet
-N pull network cable     1 / 2 empty lane   F random faults
+N pull network cable     F random faults
 Right-drag orbit, middle-drag pan, wheel zoom.  H hide help"""
 	help.add_theme_font_size_override("font_size", 13)
 	help_panel = PanelContainer.new()
@@ -1167,26 +1455,33 @@ func _update_visuals(dt: float) -> void:
 	_place_camera()
 	for b in boxes:
 		var y := BELT_TOP + b.height / 2.0
-		match b.track:
-			Track.PUSH:
-				var lane_entry := _track_pos(Track.LANE1, b.length / 2.0 + 0.02)
-				b.push_k = maxf(b.push_k, pusher_ext)
-				b.node.position = b.push_from.lerp(lane_entry, b.push_k) + Vector3(0, y, 0)
-			Track.INFEED, Track.SORTER, Track.LANE1, Track.LANE2:
-				b.node.position = _track_pos(b.track, b.s) + Vector3(0, y, 0)
-				b.node.rotation.y = -PI / 2.0 if b.track == Track.LANE1 else 0.0
-	for bit in eye_beams:
-		eye_beams[bit].material_override = mats.beam_blocked if _eye_blocked(bit) != null else mats.beam_ok
+		if b.track == Track.PUSH:
+			var dest_entry := _track_pos(b.push_dest, b.length / 2.0 + 0.02)
+			b.node.position = b.push_from.lerp(dest_entry, b.push_k) + Vector3(0, y, 0)
+		elif TRACKS.has(b.track):
+			var pos := _track_pos(b.track, b.s) + Vector3(0, y, 0)
+			if b.merge_k < 1.0:
+				pos = b.merge_from.lerp(pos, smoothstep(0.0, 1.0, b.merge_k))
+			b.node.position = pos
+			b.node.rotation.y = _track_yaw(b.track)
+	for i in eye_beams.size():
+		eye_beams[i].material_override = mats.beam_blocked if _eye_blocked(i) != null else mats.beam_ok
 	for track in motor_leds:
 		var running := _motor_running(track)
 		motor_leds[track].material_override = mats.green if running else mats.lamp_off
-		if running:
-			var bm: StandardMaterial3D = belt_mats[track]
-			bm.uv1_offset.x = fposmod(bm.uv1_offset.x - BELT_SPEED * dt / 2.0, 1.0)
+		var bm = belt_mats.get(track)
+		if running and bm != null:
+			bm.uv1_offset.x = fposmod(bm.uv1_offset.x - _speed(track) * dt / 2.0, 1.0)
 	var lamp_mat := {DO.LAMP_GREEN: mats.green, DO.LAMP_AMBER: mats.amber, DO.LAMP_RED: mats.red}
 	for bit in lamp_meshes:
 		lamp_meshes[bit].material_override = lamp_mat[bit] if _out(bit) else mats.lamp_off
-	pusher_plate.position.z = -0.55 + pusher_ext * 1.0
+	for i in pusher_plates.size():
+		var side: float = PUSHERS[i].side
+		pusher_plates[i].position.z = side * (0.55 - pusher_ext[i] * 1.0)
+	for n in blades:
+		var target_y := BELT_TOP + 0.07 if gate_up[n] else BELT_TOP - 0.12
+		blades[n].position.y = move_toward(blades[n].position.y, target_y, dt * 2.0)
+	merge_plate.position.y = BELT_TOP - 0.03 + (0.03 if _out(DO.MERGE_RELEASE) else 0.0)
 	_update_hud()
 
 
@@ -1194,7 +1489,7 @@ func _update_hud() -> void:
 	var ir := plc_ir
 	var faults: Array[String] = []
 	for code in IoMap.FAULT_BIT:
-		if IoMap.bit(ir[IR.FAULT_BITS], IoMap.FAULT_BIT[code]):
+		if IoMap.fault_active(ir, code):
 			faults.append(str(code))
 	var conn := "ONLINE" if client.is_online() and not comms_cut else "OFFLINE (%s)" % client.last_error
 	var uptime: int = ir[IR.UPTIME_LO] | (ir[IR.UPTIME_HI] << 16)
@@ -1202,7 +1497,7 @@ func _update_hud() -> void:
 	if estop_pressed: plant_faults.append("e-stop pressed")
 	if ol_infeed: plant_faults.append("infeed OL tripped")
 	if ol_sorter: plant_faults.append("sorter OL tripped")
-	if diverter_stuck: plant_faults.append("pusher stuck")
+	if pusher_stuck: plant_faults.append("pusher 1 stuck")
 	if boxes.any(func(x): return x.stuck): plant_faults.append("box jammed")
 	if boxes.any(func(x): return x.track == Track.DROPPED): plant_faults.append("box dropped in cell")
 	if jam_armed: plant_faults.append("jam armed")
@@ -1211,39 +1506,49 @@ func _update_hud() -> void:
 	var lines: Array = [
 		"PLC %s:%d  %s" % [client.host, client.port, conn],
 		"State: %s    First fault: %d %s" % [IoMap.state_name(ir[IR.PACKML_STATE]), ir[IR.FIRST_FAULT], IoMap.FAULT_TEXT.get(ir[IR.FIRST_FAULT], "?")],
-		"Active faults: %s" % (", ".join(PackedStringArray(faults)) if faults else "none"),
-		"Sorted  lane 1: %d  lane 2: %d  no-read: %d  jams: %d  uptime: %d s" % [ir[IR.LANE1_COUNT], ir[IR.LANE2_COUNT], ir[IR.NOREAD_COUNT], ir[IR.JAM_COUNT], uptime],
+		"Active faults/warnings: %s" % (", ".join(PackedStringArray(faults)) if faults else "none"),
+		"Sorted  lane 1: %d  lane 2: %d  recirculated: %d  no-read: %d  jams: %d  uptime: %d s" % [ir[IR.LANE1_COUNT], ir[IR.LANE2_COUNT],
+			ir[IR.RECIRC_COUNT], ir[IR.NOREAD_COUNT], ir[IR.JAM_COUNT], uptime],
 	]
 	for n in cells:
 		var c: Dictionary = cells[n]
-		lines.append("Cell %d  robot %s  cart %d/%d  gate %s  AMR %s" % [n, c["robot"].status_text(), ir[IR.CART1_COUNT + n - 1],
-			CELLS[n].capacity, "closed" if c["gate_closed"] else "OPEN", c["amr"].status_text()])
-	lines.append("Carts shipped: %d    Plant: %s" % [ir[IR.CARTS_SHIPPED], ", ".join(PackedStringArray(plant_faults)) if plant_faults else "normal"])
+		var stock: int = c["slots"].filter(func(s): return s["cart"] != null).size()
+		lines.append("Cell %d  robot %s  cart %d/%d  gate %s  AMR %s  empties %d/3" % [n, c["robot"].status_text(), ir[IR.CART1_COUNT + n - 1],
+			CELLS[n].capacity, "closed" if c["gate_closed"] else "OPEN", c["amr"].status_text(), stock])
+	lines.append("Carts shipped: %d   loaded on trucks: %d    Plant: %s" % [ir[IR.CARTS_SHIPPED], carts_loaded,
+		", ".join(PackedStringArray(plant_faults)) if plant_faults else "normal"])
 	lines.append("")
 	lines.append_array(event_log)
 	hud.text = "\n".join(PackedStringArray(lines))
 
 
-# ================================================== collision verification
-## Every box is a solid. Flags any two boxes (on belts, held by a robot, or
-## stacked on carts) whose volumes overlap by more than 1 cm.
+# ================================================== verification and logging
 func _box_where(id: int) -> String:
 	for b in boxes:
 		if b.id == id:
-			return ["infeed", "sorter", "lane1", "lane2", "push", "robot", "dropped"][b.track]
-	return "cart"
+			var p := b.node.global_position
+			return "%s s=%.2f kind=%d at (%.2f,%.2f,%.2f)" % [TRACK_NAMES[b.track], b.s, b.kind, p.x, p.y, p.z]
+	for node in get_tree().get_nodes_in_group("shipping_box"):
+		if node.get_meta("id") == id:
+			var p: Vector3 = node.global_position
+			return "cart at (%.2f,%.2f,%.2f)" % [p.x, p.y, p.z]
+	return "gone"
 
 
+## Every box is a solid. Flags any two boxes (belts, pushers, grippers, carts) whose volumes overlap by > 1 cm.
 func _check_overlaps() -> void:
 	var nodes := get_tree().get_nodes_in_group("shipping_box")
+	var dropped_ids := {}
+	for b in boxes:
+		if b.track == Track.DROPPED:
+			dropped_ids[b.id] = true
 	var obbs: Array[Dictionary] = []
 	for node: Node3D in nodes:
 		if not node.is_inside_tree() or node.is_queued_for_deletion():
 			continue
 		var id: int = node.get_meta("id")
-		var dropped := boxes.any(func(x): return x.id == id and x.track == Track.DROPPED)
-		if dropped:
-			continue  # a dropped box is a fault scenario, it may land anywhere
+		if dropped_ids.has(id):
+			continue
 		var size: Vector3 = node.get_meta("size")
 		var basis := node.global_basis.orthonormalized()
 		var p := node.global_position
@@ -1263,8 +1568,6 @@ func _check_overlaps() -> void:
 						print("OVERLAP ", desc)
 
 
-## Boxes only ever rotate about Y: separating-axis test on the XZ rectangles
-## plus a height-interval check. tol = allowed penetration per side.
 func _obb_overlap(a: Dictionary, b: Dictionary, tol: float) -> bool:
 	if a.y1 - tol <= b.y0 or b.y1 - tol <= a.y0:
 		return false
@@ -1277,21 +1580,45 @@ func _obb_overlap(a: Dictionary, b: Dictionary, tol: float) -> bool:
 	return true
 
 
+func _print_status() -> void:
+	var ir := plc_ir
+	var cells_txt := ""
+	for n in cells:
+		var c: Dictionary = cells[n]
+		var stock: int = c["slots"].filter(func(s): return s["cart"] != null).size()
+		cells_txt += " c%d=%s/%s/amr:%s/empties:%d" % [n, c["robot"].status_text(), ir[IR.CART1_COUNT + n - 1], c["amr"].status_text(), stock]
+	var on_loop := boxes.filter(func(x): return x.track in [Track.RECIRC_A, Track.RECIRC_B, Track.RECIRC_C]).size()
+	print("STATUS t=%.0f state=%s fault=%d lane1=%d lane2=%d recirc=%d on_loop=%d noread=%d jams=%d shipped=%d loaded=%d boxes=%d%s fps=%d phys_ms=%.2f mem_mb=%.1f nodes=%d overlaps=%d double_release_frames=%d link=%s" % [
+		sim_time, IoMap.state_name(ir[IR.PACKML_STATE]), ir[IR.FIRST_FAULT],
+		ir[IR.LANE1_COUNT], ir[IR.LANE2_COUNT], ir[IR.RECIRC_COUNT], on_loop, ir[IR.NOREAD_COUNT], ir[IR.JAM_COUNT],
+		ir[IR.CARTS_SHIPPED], carts_loaded, boxes.size(), cells_txt, Engine.get_frames_per_second(),
+		Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0,
+		Performance.get_monitor(Performance.MEMORY_STATIC) / 1048576.0,
+		Performance.get_monitor(Performance.OBJECT_NODE_COUNT), overlap_pairs.size(), double_releases, "up" if plc_alive else "DOWN"])
+
+
+## --soak=N: run, take the AMR fleet down for the middle third so lanes and the loop back up, then recover.
 func _soak_step() -> void:
-	if not fleet_paused and sim_time > soak_len / 3.0:
+	if plc_ir[IR.PACKML_STATE] == IoMap.PackML.SUSPENDED:
+		soak_saw_suspend = true
+	if not fleet_paused and sim_time > soak_len / 3.0 and sim_time < soak_len * 2.0 / 3.0:
 		fleet_paused = true
 		_log("SOAK: AMR fleet down, lanes will back up")
+	if fleet_paused and sim_time >= soak_len * 2.0 / 3.0:
+		fleet_paused = false
+		_log("SOAK: AMR fleet back")
 	if sim_time > soak_len:
-		var held: bool = plc_ir[IR.PACKML_STATE] == IoMap.PackML.HELD
-		print("SOAK done: %.0f s, state %s (first fault %d), lane1=%d lane2=%d, boxes on line %d, overlapping pairs %d" % [
-			sim_time, IoMap.state_name(plc_ir[IR.PACKML_STATE]), plc_ir[IR.FIRST_FAULT], plc_ir[IR.LANE1_COUNT],
-			plc_ir[IR.LANE2_COUNT], boxes.size(), overlap_pairs.size()])
+		var state: int = plc_ir[IR.PACKML_STATE]
+		var ok: bool = overlap_pairs.is_empty() and state == IoMap.PackML.EXECUTE and plc_ir[IR.RECIRC_COUNT] > 0
+		print("SOAK done: %.0f s, state %s (first fault %d), lane1=%d lane2=%d recirc=%d shipped=%d loaded=%d, suspended seen=%s, boxes %d, overlapping pairs %d, double-release frames %d -> %s" % [
+			sim_time, IoMap.state_name(state), plc_ir[IR.FIRST_FAULT], plc_ir[IR.LANE1_COUNT], plc_ir[IR.LANE2_COUNT],
+			plc_ir[IR.RECIRC_COUNT], plc_ir[IR.CARTS_SHIPPED], carts_loaded, soak_saw_suspend, boxes.size(), overlap_pairs.size(),
+			double_releases, "PASS" if ok else "FAIL"])
 		soak_len = 0.0
-		get_tree().quit(0 if overlap_pairs.is_empty() and held else 1)
+		get_tree().quit(0 if ok else 1)
 
 
 # ====================================================== headless autotest
-# Drives the plant like an operator and checks the PLC responds. Exit 0 = pass.
 var _at_stage := 0
 var _at_mark := 0.0
 var _at_cell := 0
@@ -1328,28 +1655,33 @@ func _autotest_step() -> void:
 			if t > 2.6:
 				if state != IoMap.PackML.EXECUTE:
 					_autotest_end(false, "start did not reach EXECUTE"); return
-				_at("EXECUTE reached; running until a full cart has shipped")
+				_at("EXECUTE reached; running until a full cart has been loaded on a truck")
 				_at_next()
 		3:
-			if state != IoMap.PackML.EXECUTE:
-				_autotest_end(false, "left EXECUTE: fault %d" % fault); return
-			if plc_ir[IR.CARTS_SHIPPED] >= 1 and plc_ir[IR.LANE1_COUNT] > 0 and plc_ir[IR.LANE2_COUNT] > 0:
-				_at("after %.0f s: lane1=%d lane2=%d cart1=%d cart2=%d shipped=%d" % [t, plc_ir[IR.LANE1_COUNT], plc_ir[IR.LANE2_COUNT],
-					plc_ir[IR.CART1_COUNT], plc_ir[IR.CART2_COUNT], plc_ir[IR.CARTS_SHIPPED]])
-				var wrong := boxes.filter(func(x): return (x.track == Track.LANE1 and x.kind != IoMap.BoxType.SMALL) or (x.track == Track.LANE2 and x.kind == IoMap.BoxType.SMALL)).size()
+			if state == IoMap.PackML.ABORTED:
+				_autotest_end(false, "aborted: fault %d" % fault); return
+			if carts_loaded >= 1 and plc_ir[IR.LANE1_COUNT] > 0 and plc_ir[IR.LANE2_COUNT] > 0:
+				_at("after %.0f s: lane1=%d lane2=%d recirc=%d cart1=%d cart2=%d shipped=%d loaded=%d" % [t, plc_ir[IR.LANE1_COUNT],
+					plc_ir[IR.LANE2_COUNT], plc_ir[IR.RECIRC_COUNT], plc_ir[IR.CART1_COUNT], plc_ir[IR.CART2_COUNT], plc_ir[IR.CARTS_SHIPPED], carts_loaded])
+				var wrong := boxes.filter(func(x): return (x.track in [Track.LANE1, Track.PICK1] and x.kind != IoMap.BoxType.SMALL) or (x.track in [Track.LANE2, Track.PICK2] and x.kind == IoMap.BoxType.SMALL)).size()
 				if wrong > 0:
+					for x in boxes:
+						if (x.track in [Track.LANE1, Track.PICK1] and x.kind != IoMap.BoxType.SMALL) or (x.track in [Track.LANE2, Track.PICK2] and x.kind == IoMap.BoxType.SMALL):
+							print("WRONG LANE box %d: %s" % [x.id, _box_where(x.id)])
 					_autotest_end(false, "%d box(es) in the wrong lane" % wrong); return
 				toggle_estop()
 				_at_next()
-			elif t > 150.0:
-				_autotest_end(false, "no cart shipped within 150 s (shipped=%d)" % plc_ir[IR.CARTS_SHIPPED])
+			elif t > 180.0:
+				_autotest_end(false, "no cart loaded within 180 s (shipped=%d)" % plc_ir[IR.CARTS_SHIPPED])
 		4:
 			if t > 0.5:
 				if state != IoMap.PackML.ABORTED or fault != IoMap.Fault.ESTOP:
 					_autotest_end(false, "e-stop not detected"); return
-				if outputs & ((1 << DO.M_INFEED) | (1 << DO.M_SORTER)) or cell_do & ((1 << CellDO.R1_ENABLE) | (1 << CellDO.R2_ENABLE)):
+				if outputs & ((1 << DO.M_INFEED) | (1 << DO.M_SORTER) | (1 << DO.M_INDUCT)) or cell_do & ((1 << CellDO.R1_ENABLE) | (1 << CellDO.R2_ENABLE)):
 					_autotest_end(false, "motors or robots still enabled after e-stop"); return
-				_at("e-stop -> ABORTED, fault 100, motors and robots disabled")
+				if cell_do & ((1 << CellDO.GATE1_RELEASE) | (1 << CellDO.GATE2_RELEASE)):
+					_autotest_end(false, "singulation blades not fail-safe after e-stop"); return
+				_at("e-stop -> ABORTED, fault 100, motors, robots and blades safe")
 				toggle_estop()
 				press(DI.PB_RESET)
 				_at_next()
@@ -1366,9 +1698,9 @@ func _autotest_step() -> void:
 				_at("vacuum loss -> fault %d after %.1f s" % [fault, t])
 				for n in cells:
 					cells[n]["robot"].vacuum_fail_armed = false
-				press(DI.PB_RESET)  # box still in the cell: robot stays faulted
+				press(DI.PB_RESET)
 				_at_next()
-			elif t > 40.0:
+			elif t > 60.0:
 				_autotest_end(false, "robot fault not detected")
 		7:
 			if t > 1.8:
@@ -1394,12 +1726,12 @@ func _autotest_step() -> void:
 					_autotest_end(false, "expected jam 201, got %d" % fault); return
 				_at("injected jam -> fault 201 after %.1f s" % t)
 				_autotest_end(true, "")
-			elif t > 20.0:
+			elif t > 30.0:
 				_autotest_end(false, "jam not detected")
 
 
 func _autotest_end(ok: bool, why: String) -> void:
-	_at("collision check: %d overlapping pair(s), %d pair-frames" % [overlap_pairs.size(), overlap_count])
+	_at("collision check: %d overlapping pair(s), %d pair-frames; double-release frames %d" % [overlap_pairs.size(), overlap_count, double_releases])
 	if ok and not overlap_pairs.is_empty():
 		ok = false
 		why = "boxes interpenetrated (see OVERLAP lines)"

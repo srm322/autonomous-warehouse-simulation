@@ -1,4 +1,5 @@
 ## Register map. Mirrors docs/io_map.md; python/tests/test_io_map.py checks it.
+## Generated from python/mock_plc/io_map.py - edit there and regenerate.
 extends RefCounted
 
 const UNIT_ID := 1
@@ -13,8 +14,9 @@ enum HR {
 	PLANT_HEARTBEAT = 3,
 	PLANT_SPARE = 4,
 	CELL_DI = 5,
+	SORT_DI = 6,
 }
-const HR_COUNT := 6
+const HR_COUNT := 7
 
 ## Input registers: PLC -> plant (FC4)
 enum IR {
@@ -34,8 +36,10 @@ enum IR {
 	CART1_COUNT = 13,
 	CART2_COUNT = 14,
 	CARTS_SHIPPED = 15,
+	RECIRC_COUNT = 16,
+	FAULT_BITS2 = 17,
 }
-const IR_COUNT := 16
+const IR_COUNT := 18
 
 ## Bits in HR0 PLANT_DI
 enum DI {
@@ -57,6 +61,16 @@ enum DI {
 	PE_LANE2_PICK = 15,
 }
 
+## Bits in HR6 SORT_DI
+enum SortDI {
+	PE_DIVERTER2 = 0,
+	DIVERTER2_EXTENDED = 1,
+	PE_RECIRC_FULL = 2,
+	PE_MERGE = 3,
+	PE_MERGE_ZONE = 4,
+	PE_RECIRC_ENTRY = 5,
+}
+
 ## Bits in IR0 PLC_DO
 enum DO {
 	M_INFEED = 0,
@@ -68,9 +82,13 @@ enum DO {
 	LAMP_AMBER = 6,
 	LAMP_RED = 7,
 	HORN = 8,
+	M_INDUCT = 9,
+	M_RECIRC = 10,
+	DIVERTER2_EXTEND = 11,
+	MERGE_RELEASE = 12,
 }
 
-## Bits in HR5 CELL_DI (cell 1 = bits 0-5, cell 2 = same + 8)
+## Bits in HR5 CELL_DI (cell 1 = bits 0-6, cell 2 = same + 8)
 enum CellDI {
 	R1_READY = 0,
 	R1_BUSY = 1,
@@ -78,56 +96,65 @@ enum CellDI {
 	R1_FAULT = 3,
 	CELL1_GATE_CLOSED = 4,
 	CART1_PRESENT = 5,
+	PE_GATE1 = 6,
 	R2_READY = 8,
 	R2_BUSY = 9,
 	R2_DONE = 10,
 	R2_FAULT = 11,
 	CELL2_GATE_CLOSED = 12,
 	CART2_PRESENT = 13,
+	PE_GATE2 = 14,
 }
 
-## Bits in IR12 CELL_DO (cell 1 = bits 0-3, cell 2 = same + 8)
+## Bits in IR12 CELL_DO (cell 1 = bits 0-4, cell 2 = same + 8)
 enum CellDO {
 	R1_ENABLE = 0,
 	R1_PICK_REQ = 1,
 	R1_RESET = 2,
 	CART1_SWAP_REQ = 3,
+	GATE1_RELEASE = 4,
 	R2_ENABLE = 8,
 	R2_PICK_REQ = 9,
 	R2_RESET = 10,
 	CART2_SWAP_REQ = 11,
+	GATE2_RELEASE = 12,
 }
 const CELL_BIT_OFFSET := {1: 0, 2: 8}
 const CART1_CAPACITY := 8
 const CART2_CAPACITY := 6
 
+## PackML states used
 enum PackML {
 	STOPPED = 2,
 	STARTING = 3,
+	SUSPENDED = 5,
 	EXECUTE = 6,
 	ABORTED = 9,
-	HELD = 11,
 	RESETTING = 15,
 }
 
+## Box types reported at the scanner
 enum BoxType {
 	NONE = 0,
 	SMALL = 1,
 	LARGE = 2,
 }
 
-## Fault code values; FAULT_BIT gives the bit in IR3 FAULT_BITS
+## Fault code values; FAULT_BIT gives the bit in FAULT_BITS (0-15) / FAULT_BITS2 (16+)
 enum Fault {
 	ESTOP = 100,
 	COMMS_LOSS = 110,
 	JAM_INFEED = 200,
 	JAM_SCANNER = 201,
 	JAM_DIVERTER = 202,
+	JAM_DIVERTER2 = 203,
 	LANE1_FULL = 300,
 	LANE2_FULL = 301,
+	RECIRC_FULL = 302,
 	OL_INFEED = 400,
 	OL_SORTER = 401,
 	DIVERTER_FB = 500,
+	DIVERTER2_FB = 501,
 	ROBOT1_FAULT = 600,
 	ROBOT2_FAULT = 601,
 	CART1_SWAP_TIMEOUT = 610,
@@ -136,11 +163,7 @@ enum Fault {
 	CELL2_GATE_OPEN = 621,
 }
 
-const FAULT_BIT := {
-	100: 0, 110: 1, 200: 2, 201: 3, 202: 4,
-	300: 5, 301: 6, 400: 7, 401: 8, 500: 9,
-	600: 10, 601: 11, 610: 12, 611: 13, 620: 14, 621: 15,
-}
+const FAULT_BIT := {100: 0, 110: 1, 200: 2, 201: 3, 202: 4, 203: 5, 300: 6, 301: 7, 302: 8, 400: 9, 401: 10, 500: 11, 501: 12, 600: 13, 601: 14, 610: 15, 611: 16, 620: 17, 621: 18}
 
 const FAULT_TEXT := {
 	0: "None",
@@ -148,12 +171,15 @@ const FAULT_TEXT := {
 	110: "Comms loss (plant heartbeat)",
 	200: "Jam at infeed photo-eye",
 	201: "Jam at scanner photo-eye",
-	202: "Jam at diverter photo-eye",
-	300: "Lane 1 full",
-	301: "Lane 2 full",
+	202: "Jam at pusher 1 photo-eye",
+	203: "Jam at pusher 2 photo-eye",
+	300: "Lane 1 full (small boxes recirculate)",
+	301: "Lane 2 full (boxes recirculate)",
+	302: "Recirculation full: inbound suspended",
 	400: "Infeed motor overload",
 	401: "Sorter motor overload",
-	500: "Diverter feedback timeout",
+	500: "Pusher 1 feedback timeout",
+	501: "Pusher 2 feedback timeout",
 	600: "Robot 1 fault (lost vacuum / dropped box)",
 	601: "Robot 2 fault (lost vacuum / dropped box)",
 	610: "Cell 1 cart swap timeout (AMR)",
@@ -172,3 +198,10 @@ static func state_name(value: int) -> String:
 
 static func bit(word: int, n: int) -> bool:
 	return (word >> n) & 1 == 1
+
+
+## Active-fault test across FAULT_BITS (IR3) and FAULT_BITS2 (IR17).
+static func fault_active(ir: Array, code: int) -> bool:
+	var b: int = FAULT_BIT[code]
+	var word: int = ir[IR.FAULT_BITS] if b < 16 else ir[IR.FAULT_BITS2]
+	return bit(word, b % 16)

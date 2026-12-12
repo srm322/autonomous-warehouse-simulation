@@ -179,6 +179,15 @@ static func build_materials() -> Dictionary:
 	m.robot_dark = pbr(Color(0.14, 0.14, 0.15), 0.5, 0.4)
 	m.amr = pbr(Color(0.94, 0.55, 0.12), 0.45, 0.1)
 	m.amr_dark = pbr(Color(0.08, 0.08, 0.09), 0.6, 0.2)
+	m.amr_supply = pbr(Color(0.15, 0.62, 0.45), 0.45, 0.1)   # empty-cart supply robots
+	m.amr_dock = pbr(Color(0.18, 0.36, 0.80), 0.45, 0.1)     # dock / trailer robots
+	var asphalt := pbr(Color.WHITE, 0.95)
+	asphalt.albedo_texture = noise_texture(0.02, Color(0.035, 0.035, 0.04), Color(0.07, 0.07, 0.075), 41)
+	asphalt.uv1_triplanar = true
+	asphalt.uv1_scale = Vector3(0.2, 0.2, 0.2)
+	m.asphalt = asphalt
+	m.blade = pbr(Color(0.95, 0.75, 0.05), 0.35, 0.6)
+	m.pick_rollers = pbr(Color(0.55, 0.57, 0.6), 0.25, 0.9)
 	m.cart = pbr(Color(0.55, 0.57, 0.60), 0.4, 0.8)
 	m.cart_deck = pbr(Color(0.30, 0.31, 0.33), 0.6, 0.5)
 	m.rack_upright = pbr(Color(0.12, 0.30, 0.62), 0.5, 0.3)

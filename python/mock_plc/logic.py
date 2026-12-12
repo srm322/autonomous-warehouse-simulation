@@ -23,7 +23,6 @@ from .io_map import (
     DO,
     FAULT_BIT,
     FIFO_DEPTH,
-    HOLD_FAULTS,
     HR,
     HR_COUNT,
     IR,
@@ -31,14 +30,22 @@ from .io_map import (
     JAM_FAULTS,
     JAM_TIME,
     LANE_FULL_TIME,
+    PICK_TRANSIT_TIMEOUT,
+    RECIRC_CLEAR_TIME,
+    RECIRC_FULL_TIME,
     RESET_TIME,
+    RESTART_WARN_TIME,
     ROBOT_RESET_PULSE,
+    SELF_CLEARING,
     START_WARN_TIME,
+    SUSPEND_FAULTS,
+    WARNING_FAULTS,
     BoxType,
     CellDI,
     CellDO,
     Fault,
     PackML,
+    SortDI,
     get_bit,
     pack_bits,
 )
@@ -72,13 +79,55 @@ class RisingEdge:
         return q
 
 
+class FallingEdge:
+    """F_TRIG."""
+
+    def __init__(self) -> None:
+        self._last = False
+
+    def __call__(self, inp: bool) -> bool:
+        q = self._last and not inp
+        self._last = inp
+        return q
+
+
+class Pusher:
+    """One pusher/diverter: timed extend pulse with extended-feedback supervision."""
+
+    def __init__(self, fault: Fault) -> None:
+        self.fault = fault
+        self.until: float | None = None
+        self.started = 0.0
+        self.fb_seen = False
+
+    def fire(self, now: float) -> None:
+        self.until = now + DIVERT_PULSE
+        self.started = now
+        self.fb_seen = False
+
+    def supervise(self, extended: bool, now: float) -> Fault | None:
+        if self.until is None:
+            return None
+        if extended:
+            self.fb_seen = True
+        failed = not self.fb_seen and now - self.started >= DIVERTER_FB_TIME
+        if now >= self.until:
+            self.until = None
+        return self.fault if failed else None
+
+    @property
+    def extending(self) -> bool:
+        return self.until is not None
+
+
 ROBOT_FAULT = {1: Fault.ROBOT1_FAULT, 2: Fault.ROBOT2_FAULT}
 SWAP_TIMEOUT = {1: Fault.CART1_SWAP_TIMEOUT, 2: Fault.CART2_SWAP_TIMEOUT}
 GATE_OPEN = {1: Fault.CELL1_GATE_OPEN, 2: Fault.CELL2_GATE_OPEN}
+PICK_PE = {1: DI.PE_LANE1_PICK, 2: DI.PE_LANE2_PICK}
 
 
 class Cell:
-    """PLC side of one palletizing cell: robot handshake, cart count, swap request."""
+    """PLC side of one palletizing cell: singulation gate, robot handshake, cart count, swap request."""
 
     def __init__(self, n: int) -> None:
         self.n = n
@@ -88,7 +137,12 @@ class Cell:
         self.full = False
         self.req = False
         self.swap_since: float | None = None
+        self.releasing = False         # singulation gate is down, letting one box through
+        self.seen_box = False          # a box has reached the gate during this release
+        self.zone_reserved = False     # a released box is on its way to / sitting in the pick zone
+        self.reserved_since = 0.0
         self._done_edge = RisingEdge()
+        self._pick_fall = FallingEdge()
         self._last_present: bool | None = None
         self.outputs = 0
 
@@ -106,6 +160,7 @@ class Counters:
     lane2: int = 0
     jams: int = 0
     noreads: int = 0
+    recirc: int = 0
     carts_shipped: int = 0
     uptime_s: float = 0.0
 
@@ -116,7 +171,8 @@ class LineController:
     latched: set[Fault] = field(default_factory=set)
     first_fault: int = 0
     counters: Counters = field(default_factory=Counters)
-    fifo: deque[int] = field(default_factory=lambda: deque(maxlen=FIFO_DEPTH))
+    fifo: deque[int] = field(default_factory=lambda: deque(maxlen=FIFO_DEPTH))    # scanner -> diverter 1
+    fifo2: deque[int] = field(default_factory=lambda: deque(maxlen=FIFO_DEPTH))   # diverter 1 -> diverter 2
     heartbeat: int = 0
 
     def __post_init__(self) -> None:
@@ -124,21 +180,21 @@ class LineController:
         self._last_now: float | None = None
         self._plant_hb: int | None = None
         self._plant_hb_changed = 0.0
-        self._divert_until: float | None = None
-        self._divert_started = 0.0
-        self._divert_fb_seen = False
-        self._jam = {
-            Fault.JAM_INFEED: OnDelay(JAM_TIME),
-            Fault.JAM_SCANNER: OnDelay(JAM_TIME),
-            Fault.JAM_DIVERTER: OnDelay(JAM_TIME),
-        }
+        self._unsuspend_since: float | None = None
+        self.pusher1 = Pusher(Fault.DIVERTER_FB)
+        self.pusher2 = Pusher(Fault.DIVERTER2_FB)
+        self._jam = {f: OnDelay(JAM_TIME) for f in JAM_FAULTS}
         self._full = {Fault.LANE1_FULL: OnDelay(LANE_FULL_TIME), Fault.LANE2_FULL: OnDelay(LANE_FULL_TIME)}
+        self._recirc_full = OnDelay(RECIRC_FULL_TIME)
+        self._recirc_clear = OnDelay(RECIRC_CLEAR_TIME)
         self._start_edge = RisingEdge()
         self._reset_edge = RisingEdge()
         self._scanner_edge = RisingEdge()
         self._diverter_edge = RisingEdge()
+        self._diverter2_edge = RisingEdge()
         self._lane1_edge = RisingEdge()
         self._lane2_edge = RisingEdge()
+        self._merging = False
         self._outputs = 0
         self.cells = {1: Cell(1), 2: Cell(2)}
 
@@ -148,18 +204,36 @@ class LineController:
             self.state = state
             self._state_since = now
 
+    @staticmethod
+    def _rank(fault: int) -> int:
+        """First-out priority: abort 2, suspend 1, warning 0."""
+        if fault in WARNING_FAULTS:
+            return 0
+        if fault in SUSPEND_FAULTS:
+            return 1
+        return 2
+
     def _latch(self, fault: Fault) -> None:
         if fault in self.latched:
             return
         self.latched.add(fault)
         if fault in JAM_FAULTS:
             self.counters.jams += 1
-        # first-out: an abort fault may displace a hold fault, nothing else is replaced
-        if not self.first_fault or (self.first_fault in HOLD_FAULTS and fault not in HOLD_FAULTS):
+        # first-out: a more serious class displaces a lesser one, nothing else is replaced
+        if not self.first_fault or self._rank(fault) > self._rank(self.first_fault):
             self.first_fault = int(fault)
 
+    def _clear(self, fault: Fault) -> None:
+        """Self-clearing condition went away."""
+        if fault not in self.latched:
+            return
+        self.latched.discard(fault)
+        if self.first_fault == fault:
+            remaining = sorted(self.latched, key=self._rank, reverse=True)
+            self.first_fault = int(remaining[0]) if remaining else 0
+
     def _abort_conditions(self, di: int, now: float) -> set[Fault]:
-        """Abort-class fault conditions that are physically present right now."""
+        """Abort-class fault conditions that are physically present right now (robots excluded)."""
         present: set[Fault] = set()
         if not get_bit(di, DI.ESTOP_OK):
             present.add(Fault.ESTOP)
@@ -177,10 +251,10 @@ class LineController:
     def _gates_closed(self, cdi: int) -> bool:
         return all(c.inp(cdi, CellDI.CELL1_GATE_CLOSED) for c in self.cells.values())
 
+    # ---- cells: singulation gate, robot handshake, carts -----------------
     def _update_cells(self, di: int, cdi: int, now: float) -> None:
-        enable = self.state in (PackML.EXECUTE, PackML.HELD)
+        lanes_running = self.state in (PackML.EXECUTE, PackML.SUSPENDED)
         resetting_robots = self.state == PackML.RESETTING and now - self._state_since < ROBOT_RESET_PULSE
-        pick_pe = {1: get_bit(di, DI.PE_LANE1_PICK), 2: get_bit(di, DI.PE_LANE2_PICK)}
         for c in self.cells.values():
             ready = c.inp(cdi, CellDI.R1_READY)
             busy = c.inp(cdi, CellDI.R1_BUSY)
@@ -188,8 +262,27 @@ class LineController:
             fault = c.inp(cdi, CellDI.R1_FAULT)
             gate = c.inp(cdi, CellDI.CELL1_GATE_CLOSED)
             present = c.inp(cdi, CellDI.CART1_PRESENT)
+            at_gate = c.inp(cdi, CellDI.PE_GATE1)
+            pick = get_bit(di, PICK_PE[c.n])
 
-            # cart taken away by the AMR: ship it, start counting the next one
+            # --- singulation gate: release exactly one box into an empty pick zone
+            if c._pick_fall(pick):
+                c.zone_reserved = False  # robot took the box
+            if c.zone_reserved and not pick and lanes_running and now - c.reserved_since > PICK_TRANSIT_TIMEOUT:
+                c.zone_reserved = False  # released box never arrived (removed by hand): self-heal
+            if not c.releasing and lanes_running and not pick and not c.zone_reserved:
+                c.releasing = True
+                c.seen_box = False
+            if c.releasing:
+                if at_gate:
+                    c.seen_box = True
+                elif c.seen_box:
+                    # box has fully passed the blade: blade up, zone now holds that box
+                    c.releasing = False
+                    c.zone_reserved = True
+                    c.reserved_since = now
+
+            # --- carts
             if c._last_present and not present:
                 if c.full:
                     self.counters.carts_shipped += 1
@@ -197,38 +290,34 @@ class LineController:
                 c.full = False
             c._last_present = present
 
-            # handshake step 3: robot finished a place
             if c._done_edge(done):
                 c.count += 1
                 c.req = False
                 if c.count >= c.capacity:
                     c.full = True
 
-            # swap request supervision (hold class, clears itself)
             if c.full and c.swap_since is None:
                 c.swap_since = now
             if c.swap_since is not None and present and not c.full:
                 c.swap_since = None
-            fault_code = SWAP_TIMEOUT[c.n]
             if c.swap_since is not None and now - c.swap_since >= CART_SWAP_TIMEOUT:
-                self._latch(fault_code)
-            elif c.swap_since is None and fault_code in self.latched:
-                self.latched.discard(fault_code)
-                if self.first_fault == fault_code:
-                    self.first_fault = 0
+                self._latch(SWAP_TIMEOUT[c.n])
+            elif c.swap_since is None:
+                self._clear(SWAP_TIMEOUT[c.n])
 
-            # handshake step 1: request a pick
-            if (not c.req and enable and pick_pe[c.n] and present and not c.full
+            # --- robot handshake
+            if (not c.req and lanes_running and pick and present and not c.full
                     and ready and gate and not fault and not done):
                 c.req = True
-            if c.req and not busy and not pick_pe[c.n]:
-                c.req = False  # box removed before the robot started
+            if c.req and not busy and not pick:
+                c.req = False
 
             c.outputs = pack_bits({
-                c.out_bit(CellDO.R1_ENABLE): enable,
-                c.out_bit(CellDO.R1_PICK_REQ): c.req and enable,
+                c.out_bit(CellDO.R1_ENABLE): lanes_running,
+                c.out_bit(CellDO.R1_PICK_REQ): c.req and lanes_running,
                 c.out_bit(CellDO.R1_RESET): resetting_robots,
                 c.out_bit(CellDO.CART1_SWAP_REQ): c.full,
+                c.out_bit(CellDO.GATE1_RELEASE): c.releasing and lanes_running,
             })
 
     # ---- one scan --------------------------------------------------------
@@ -244,10 +333,10 @@ class LineController:
 
         di = hr[HR.PLANT_DI]
         cdi = hr[HR.CELL_DI]
+        sdi = hr[HR.SORT_DI]
         box_type = hr[HR.BOX_TYPE]
         plant_hb = hr[HR.PLANT_HEARTBEAT]
 
-        # Comms watchdog: the plant heartbeat must keep changing.
         if plant_hb != self._plant_hb:
             self._plant_hb = plant_hb
             self._plant_hb_changed = now
@@ -256,65 +345,59 @@ class LineController:
         reset = self._reset_edge(get_bit(di, DI.PB_RESET))
         stop = get_bit(di, DI.PB_STOP)
 
-        conveyors_running = self.state == PackML.EXECUTE
+        sort_running = self.state in (PackML.EXECUTE, PackML.SUSPENDED)
 
-        # Abort-class faults: e-stop, comms, overloads (any state)
-        present = self._abort_conditions(di, now)
-        for fault in present:
+        # ---- abort-class faults
+        for fault in self._abort_conditions(di, now):
             self._latch(fault)
-        # Robot controller faults (not while Resetting: that is when robots get reset)
         if self.state != PackML.RESETTING:
             for fault in self._robot_faults_present(cdi):
                 self._latch(fault)
-        # Safety gates: opening one while the line can move aborts
-        if self.state in (PackML.STARTING, PackML.EXECUTE, PackML.HELD):
+        if self.state in (PackML.STARTING, PackML.EXECUTE, PackML.SUSPENDED):
             for c in self.cells.values():
                 if not c.inp(cdi, CellDI.CELL1_GATE_CLOSED):
                     self._latch(GATE_OPEN[c.n])
 
-        # Jams: photo-eye blocked too long while its belt runs
         jam_inputs = {
             Fault.JAM_INFEED: get_bit(di, DI.PE_INFEED),
             Fault.JAM_SCANNER: get_bit(di, DI.PE_SCANNER),
             Fault.JAM_DIVERTER: get_bit(di, DI.PE_DIVERTER),
+            Fault.JAM_DIVERTER2: get_bit(sdi, SortDI.PE_DIVERTER2),
         }
         for fault, blocked in jam_inputs.items():
-            if self._jam[fault](blocked and conveyors_running, now):
+            if self._jam[fault](blocked and sort_running, now):
                 self._latch(fault)
 
-        # Diverter feedback supervision
-        extending = self._divert_until is not None
-        if extending:
-            if get_bit(di, DI.DIVERTER_EXTENDED):
-                self._divert_fb_seen = True
-            if not self._divert_fb_seen and now - self._divert_started >= DIVERTER_FB_TIME:
-                self._latch(Fault.DIVERTER_FB)
-            if now >= self._divert_until:
-                self._divert_until = None
+        for pusher, fb in ((self.pusher1, get_bit(di, DI.DIVERTER_EXTENDED)),
+                           (self.pusher2, get_bit(sdi, SortDI.DIVERTER2_EXTENDED))):
+            failed = pusher.supervise(fb, now)
+            if failed is not None:
+                self._latch(failed)
 
-        # Lane full (hold class): only meaningful while running
-        lane_full_now = {
-            Fault.LANE1_FULL: get_bit(di, DI.LANE1_FULL),
-            Fault.LANE2_FULL: get_bit(di, DI.LANE2_FULL),
-        }
-        for fault, blocked in lane_full_now.items():
-            timed_out = self._full[fault](blocked and self.state in (PackML.EXECUTE, PackML.HELD), now)
-            if timed_out:
+        # ---- self-clearing conditions: lane full (warning), recirc full (suspend)
+        for fault, blocked in ((Fault.LANE1_FULL, get_bit(di, DI.LANE1_FULL)),
+                               (Fault.LANE2_FULL, get_bit(di, DI.LANE2_FULL))):
+            if self._full[fault](blocked and sort_running, now):
                 self._latch(fault)
-            elif fault in self.latched and not blocked:
-                self.latched.discard(fault)
-                if self.first_fault == fault:
-                    self.first_fault = 0
+            elif not blocked:
+                self._clear(fault)
+        recirc_full = get_bit(sdi, SortDI.PE_RECIRC_FULL)
+        if self._recirc_full(recirc_full and sort_running, now):
+            self._latch(Fault.RECIRC_FULL)
+        if self._recirc_clear(not recirc_full, now):
+            self._clear(Fault.RECIRC_FULL)
 
-        abort_latched = any(f not in HOLD_FAULTS for f in self.latched)
-        hold_active = any(f in HOLD_FAULTS for f in self.latched)
+        abort_latched = any(f not in SELF_CLEARING for f in self.latched)
+        suspend_active = any(f in SUSPEND_FAULTS for f in self.latched)
 
         # ---- PackML state machine ------------------------------------
         in_state = now - self._state_since
         if abort_latched and self.state != PackML.ABORTED:
             self._goto(PackML.ABORTED, now)
-            self._divert_until = None
+            self.pusher1.until = None
+            self.pusher2.until = None
             self.fifo.clear()
+            self.fifo2.clear()
         elif self.state == PackML.STOPPED:
             if start and not stop and self._gates_closed(cdi):
                 self._goto(PackML.STARTING, now)
@@ -326,18 +409,22 @@ class LineController:
         elif self.state == PackML.EXECUTE:
             if stop:
                 self._goto(PackML.STOPPED, now)
-            elif hold_active:
-                self._goto(PackML.HELD, now)
-        elif self.state == PackML.HELD:
+            elif suspend_active:
+                self._goto(PackML.SUSPENDED, now)
+                self._unsuspend_since = None
+        elif self.state == PackML.SUSPENDED:
+            # downstream blocked: inbound stopped, everything else drains; resumes by itself
             if stop:
                 self._goto(PackML.STOPPED, now)
-            elif start and not hold_active:
-                self._goto(PackML.EXECUTE, now)
+            elif suspend_active:
+                self._unsuspend_since = None
+            else:
+                if self._unsuspend_since is None:
+                    self._unsuspend_since = now
+                if now - self._unsuspend_since >= RESTART_WARN_TIME:
+                    self._goto(PackML.EXECUTE, now)
         elif self.state == PackML.ABORTED:
-            # Reset needs every abort condition gone. For a latched jam that means
-            # its own photo-eye is clear; boxes parked on other eyes are fine.
             jam_still_blocked = any(jam_inputs[f] for f in self.latched if f in JAM_FAULTS)
-            # Robot faults are not checked here: Resetting pulses the robot reset.
             if (reset and not self._abort_conditions(di, now) and not jam_still_blocked
                     and self._gates_closed(cdi)):
                 self.latched.clear()
@@ -346,31 +433,48 @@ class LineController:
         elif self.state == PackML.RESETTING:
             if in_state >= RESET_TIME:
                 still_faulted = self._robot_faults_present(cdi)
-                if still_faulted:  # robot did not clear (box still in the cell)
+                if still_faulted:
                     for fault in still_faulted:
                         self._latch(fault)
                     self._goto(PackML.ABORTED, now)
                 else:
                     self.fifo.clear()
+                    self.fifo2.clear()
                     self._goto(PackML.STOPPED, now)
 
         running = self.state == PackML.EXECUTE
+        sort_running = self.state in (PackML.EXECUTE, PackML.SUSPENDED)
+        lane1_blocked = get_bit(di, DI.LANE1_FULL)
+        lane2_blocked = get_bit(di, DI.LANE2_FULL)
 
-        # ---- Sort tracking (only while running) ----------------------
-        if self._scanner_edge(get_bit(di, DI.PE_SCANNER)) and running:
+        # ---- Sort tracking --------------------------------------------
+        if self._scanner_edge(get_bit(di, DI.PE_SCANNER)) and sort_running:
             self.fifo.append(box_type)
-        if self._diverter_edge(get_bit(di, DI.PE_DIVERTER)) and running:
+        if self._diverter_edge(get_bit(di, DI.PE_DIVERTER)) and sort_running:
             box = self.fifo.popleft() if self.fifo else BoxType.NONE
-            if box == BoxType.SMALL:
-                self._divert_until = now + DIVERT_PULSE
-                self._divert_started = now
-                self._divert_fb_seen = False
-            elif box != BoxType.LARGE:
-                self.counters.noreads += 1
+            if box == BoxType.SMALL and not lane1_blocked:
+                self.pusher1.fire(now)
+            else:
+                if box not in (BoxType.SMALL, BoxType.LARGE):
+                    self.counters.noreads += 1
+                self.fifo2.append(box)  # decided at diverter 2: lane 2 or recirculation
+        if self._diverter2_edge(get_bit(sdi, SortDI.PE_DIVERTER2)) and sort_running:
+            box = self.fifo2.popleft() if self.fifo2 else BoxType.NONE
+            # small boxes only get here when lane 1 was full; anything else recirculates if lane 2 is full
+            if box == BoxType.SMALL or lane2_blocked:
+                self.pusher2.fire(now)
+                self.counters.recirc += 1
         if self._lane1_edge(get_bit(di, DI.PE_LANE1_ENTRY)):
             self.counters.lane1 += 1
         if self._lane2_edge(get_bit(di, DI.PE_LANE2_ENTRY)):
             self.counters.lane2 += 1
+
+        # ---- Merge: recirculated box joins the infeed in a gap
+        if self._merging and not get_bit(sdi, SortDI.PE_MERGE):
+            self._merging = False
+        if (not self._merging and sort_running and get_bit(sdi, SortDI.PE_MERGE)
+                and not get_bit(sdi, SortDI.PE_MERGE_ZONE)):
+            self._merging = True
 
         if running:
             self.counters.uptime_s += dt
@@ -378,18 +482,22 @@ class LineController:
         self._update_cells(di, cdi, now)
 
         # ---- Outputs -------------------------------------------------
-        lanes_on = self.state in (PackML.EXECUTE, PackML.HELD)
+        restart_warning = self.state == PackML.SUSPENDED and self._unsuspend_since is not None
         self._outputs = pack_bits(
             {
-                DO.M_INFEED: running,
-                DO.M_SORTER: running,
-                DO.M_LANE1: lanes_on,
-                DO.M_LANE2: lanes_on,
-                DO.DIVERTER_EXTEND: running and self._divert_until is not None,
+                DO.M_INDUCT: running,
+                DO.M_INFEED: sort_running,
+                DO.M_SORTER: sort_running,
+                DO.M_RECIRC: sort_running,
+                DO.M_LANE1: sort_running,
+                DO.M_LANE2: sort_running,
+                DO.DIVERTER_EXTEND: sort_running and self.pusher1.extending,
+                DO.DIVERTER2_EXTEND: sort_running and self.pusher2.extending,
+                DO.MERGE_RELEASE: sort_running and self._merging,
                 DO.LAMP_GREEN: running,
-                DO.LAMP_AMBER: self.state in (PackML.STOPPED, PackML.HELD, PackML.RESETTING),
+                DO.LAMP_AMBER: self.state in (PackML.STOPPED, PackML.SUSPENDED, PackML.RESETTING),
                 DO.LAMP_RED: self.state == PackML.ABORTED,
-                DO.HORN: self.state == PackML.STARTING,
+                DO.HORN: self.state == PackML.STARTING or restart_warning,
             }
         )
         return self.input_registers()
@@ -397,20 +505,25 @@ class LineController:
     def input_registers(self) -> list[int]:
         ir = [0] * IR_COUNT
         uptime = int(self.counters.uptime_s) & 0xFFFFFFFF
+        bits = 0
+        for f in self.latched:
+            bits |= 1 << FAULT_BIT[f]
         ir[IR.PLC_DO] = self._outputs
         ir[IR.PACKML_STATE] = int(self.state)
         ir[IR.FIRST_FAULT] = self.first_fault
-        ir[IR.FAULT_BITS] = pack_bits({FAULT_BIT[f]: True for f in self.latched})
+        ir[IR.FAULT_BITS] = bits & 0xFFFF
+        ir[IR.FAULT_BITS2] = bits >> 16
         ir[IR.PLC_HEARTBEAT] = self.heartbeat
         ir[IR.LANE1_COUNT] = self.counters.lane1 & 0xFFFF
         ir[IR.LANE2_COUNT] = self.counters.lane2 & 0xFFFF
         ir[IR.JAM_COUNT] = self.counters.jams & 0xFFFF
         ir[IR.UPTIME_LO] = uptime & 0xFFFF
         ir[IR.UPTIME_HI] = uptime >> 16
-        ir[IR.TRACKED_COUNT] = len(self.fifo)
+        ir[IR.TRACKED_COUNT] = len(self.fifo) + len(self.fifo2)
         ir[IR.NOREAD_COUNT] = self.counters.noreads & 0xFFFF
         ir[IR.CELL_DO] = self.cells[1].outputs | self.cells[2].outputs
         ir[IR.CART1_COUNT] = self.cells[1].count
         ir[IR.CART2_COUNT] = self.cells[2].count
         ir[IR.CARTS_SHIPPED] = self.counters.carts_shipped & 0xFFFF
+        ir[IR.RECIRC_COUNT] = self.counters.recirc & 0xFFFF
         return ir

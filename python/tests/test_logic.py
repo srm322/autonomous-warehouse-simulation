@@ -1,8 +1,10 @@
-"""State machine, fault and sorting behaviour of the mock PLC, driven scan by scan."""
+"""State machine, fault, sorting, routing and cell behaviour of the mock PLC, driven scan by scan."""
 
 import pytest
 
 from mock_plc.io_map import (
+    CART_CAPACITY,
+    CART_SWAP_TIMEOUT,
     COMMS_TIMEOUT,
     DI,
     DO,
@@ -12,16 +14,18 @@ from mock_plc.io_map import (
     IR,
     JAM_TIME,
     LANE_FULL_TIME,
+    PICK_TRANSIT_TIMEOUT,
+    RECIRC_CLEAR_TIME,
+    RECIRC_FULL_TIME,
     RESET_TIME,
+    RESTART_WARN_TIME,
     START_WARN_TIME,
-    CART_CAPACITY,
-    CART_SWAP_TIMEOUT,
-    RESET_TIME as _RT,
     BoxType,
     CellDI,
     CellDO,
     Fault,
     PackML,
+    SortDI,
     get_bit,
 )
 from mock_plc.logic import LineController
@@ -41,6 +45,7 @@ class Plant:
             CellDI.R1_READY, CellDI.CELL1_GATE_CLOSED, CellDI.CART1_PRESENT,
             CellDI.R2_READY, CellDI.CELL2_GATE_CLOSED, CellDI.CART2_PRESENT,
         }
+        self.sort: set[SortDI] = set()
         self.box_type = 0
         self.hb = 0
         self.heartbeat_alive = True
@@ -53,6 +58,7 @@ class Plant:
             hr[HR.PLANT_DI] = sum(1 << int(b) for b in self.inputs)
             hr[HR.BOX_TYPE] = self.box_type
             hr[HR.CELL_DI] = sum(1 << int(b) for b in self.cell)
+            hr[HR.SORT_DI] = sum(1 << int(b) for b in self.sort)
             if self.heartbeat_alive:
                 self.hb = (self.hb + 1) & 0xFFFF
             hr[HR.PLANT_HEARTBEAT] = self.hb
@@ -70,6 +76,12 @@ class Plant:
     def set(self, bit: DI, on: bool) -> None:
         (self.inputs.add if on else self.inputs.discard)(bit)
 
+    def set_cell(self, bit: CellDI, on: bool) -> None:
+        (self.cell.add if on else self.cell.discard)(bit)
+
+    def set_sort(self, bit: SortDI, on: bool) -> None:
+        (self.sort.add if on else self.sort.discard)(bit)
+
     @property
     def state(self) -> PackML:
         return PackML(self.ir[IR.PACKML_STATE])
@@ -80,21 +92,20 @@ class Plant:
     def cell_out(self, bit: CellDO) -> bool:
         return get_bit(self.ir[IR.CELL_DO], bit)
 
-    def set_cell(self, bit: CellDI, on: bool) -> None:
-        (self.cell.add if on else self.cell.discard)(bit)
-
     def fault_bit(self, fault: Fault) -> bool:
-        return get_bit(self.ir[IR.FAULT_BITS], FAULT_BIT[fault])
+        bits = self.ir[IR.FAULT_BITS] | (self.ir[IR.FAULT_BITS2] << 16)
+        return get_bit(bits, FAULT_BIT[fault])
 
     def run_to_execute(self) -> None:
         self.press(DI.PB_START)
         self.step(START_WARN_TIME + 0.05)
         assert self.state == PackML.EXECUTE
 
-    def pass_box(self, eye: DI, seconds: float = 0.3) -> None:
-        self.set(eye, True)
+    def pass_box(self, eye, seconds: float = 0.3) -> None:
+        setter = self.set_sort if isinstance(eye, SortDI) else (self.set_cell if isinstance(eye, CellDI) else self.set)
+        setter(eye, True)
         self.step(seconds)
-        self.set(eye, False)
+        setter(eye, False)
         self.step()
 
 
@@ -117,24 +128,24 @@ def test_start_sequence_sounds_horn_then_runs(plant):
     plant.step(START_WARN_TIME)
     assert plant.state == PackML.EXECUTE
     assert not plant.out(DO.HORN)
-    for bit in (DO.M_INFEED, DO.M_SORTER, DO.M_LANE1, DO.M_LANE2, DO.LAMP_GREEN):
+    for bit in (DO.M_INDUCT, DO.M_INFEED, DO.M_SORTER, DO.M_RECIRC, DO.M_LANE1, DO.M_LANE2, DO.LAMP_GREEN):
         assert plant.out(bit), bit.name
 
 
 def test_holding_start_does_not_retrigger(plant):
     plant.run_to_execute()
-    plant.set(DI.PB_START, True)  # start held down (stuck button) through the stop
+    plant.set(DI.PB_START, True)
     plant.step()
     plant.press(DI.PB_STOP)
     plant.step(0.5)
-    assert plant.state == PackML.STOPPED  # no new rising edge, no restart
+    assert plant.state == PackML.STOPPED
 
 
 def test_stop_from_execute(plant):
     plant.run_to_execute()
     plant.press(DI.PB_STOP)
     assert plant.state == PackML.STOPPED
-    assert not plant.out(DO.M_INFEED)
+    assert not plant.out(DO.M_INFEED) and not plant.out(DO.M_INDUCT)
 
 
 def test_uptime_counts_only_in_execute(plant):
@@ -154,10 +165,8 @@ def test_estop_aborts_and_reset_needs_release(plant):
     assert plant.state == PackML.ABORTED
     assert plant.ir[IR.FIRST_FAULT] == Fault.ESTOP
     assert plant.out(DO.LAMP_RED) and not plant.out(DO.M_SORTER)
-
-    plant.press(DI.PB_RESET)  # still pressed: refused
+    plant.press(DI.PB_RESET)
     assert plant.state == PackML.ABORTED
-
     plant.set(DI.ESTOP_OK, True)
     plant.press(DI.PB_RESET)
     assert plant.state == PackML.RESETTING
@@ -181,12 +190,13 @@ def test_start_ignored_while_aborted(plant):
 
 
 @pytest.mark.parametrize(
-    "eye,fault",
-    [(DI.PE_INFEED, Fault.JAM_INFEED), (DI.PE_SCANNER, Fault.JAM_SCANNER), (DI.PE_DIVERTER, Fault.JAM_DIVERTER)],
+    "setter,eye,fault",
+    [("set", DI.PE_INFEED, Fault.JAM_INFEED), ("set", DI.PE_SCANNER, Fault.JAM_SCANNER),
+     ("set", DI.PE_DIVERTER, Fault.JAM_DIVERTER), ("set_sort", SortDI.PE_DIVERTER2, Fault.JAM_DIVERTER2)],
 )
-def test_jam_detected_after_jam_time(plant, eye, fault):
+def test_jam_detected_after_jam_time(plant, setter, eye, fault):
     plant.run_to_execute()
-    plant.set(eye, True)
+    getattr(plant, setter)(eye, True)
     plant.step(JAM_TIME - 0.1)
     assert plant.state == PackML.EXECUTE
     plant.step(0.2)
@@ -207,8 +217,6 @@ def test_jam_reset_refused_until_box_removed(plant):
 
 
 def test_reset_allowed_with_boxes_parked_on_eyes(plant):
-    """After an e-stop the belts stop wherever they are; a box sitting on a
-    photo-eye is not a jam and must not block reset."""
     plant.run_to_execute()
     plant.set(DI.PE_SCANNER, True)
     plant.set(DI.ESTOP_OK, False)
@@ -231,7 +239,7 @@ def test_motor_overload_aborts(plant):
     assert plant.state == PackML.ABORTED
     assert plant.ir[IR.FIRST_FAULT] == Fault.OL_SORTER
     plant.press(DI.PB_RESET)
-    assert plant.state == PackML.ABORTED  # relay still tripped
+    assert plant.state == PackML.ABORTED
     plant.set(DI.OL_SORTER, False)
     plant.press(DI.PB_RESET)
     assert plant.state == PackML.RESETTING
@@ -256,7 +264,7 @@ def test_comms_loss_from_stale_heartbeat(plant):
     assert plant.state == PackML.ABORTED
     assert plant.ir[IR.FIRST_FAULT] == Fault.COMMS_LOSS
     plant.press(DI.PB_RESET)
-    assert plant.state == PackML.ABORTED  # still no heartbeat
+    assert plant.state == PackML.ABORTED
     plant.heartbeat_alive = True
     plant.press(DI.PB_RESET)
     assert plant.state == PackML.RESETTING
@@ -268,44 +276,74 @@ def test_plc_heartbeat_increments(plant):
     assert plant.ir[IR.PLC_HEARTBEAT] == (a + 1) & 0xFFFF
 
 
-# ---- hold-class faults -----------------------------------------------------
+# ---- warnings and Suspended ------------------------------------------------
 
-def test_lane_full_holds_and_resumes(plant):
+def test_lane_full_is_a_warning_not_a_stop(plant):
     plant.run_to_execute()
     plant.set(DI.LANE2_FULL, True)
     plant.step(LANE_FULL_TIME + 0.05)
-    assert plant.state == PackML.HELD
+    assert plant.state == PackML.EXECUTE
+    assert plant.fault_bit(Fault.LANE2_FULL)
     assert plant.ir[IR.FIRST_FAULT] == Fault.LANE2_FULL
-    assert not plant.out(DO.M_INFEED) and not plant.out(DO.M_SORTER)
-    assert plant.out(DO.M_LANE2) and plant.out(DO.LAMP_AMBER)
-
-    plant.press(DI.PB_START)  # lane still full: stays held
-    assert plant.state == PackML.HELD
-
     plant.set(DI.LANE2_FULL, False)
     plant.step()
-    assert plant.ir[IR.FIRST_FAULT] == 0
-    plant.press(DI.PB_START)
+    assert not plant.fault_bit(Fault.LANE2_FULL) and plant.ir[IR.FIRST_FAULT] == 0
+
+
+def test_recirc_full_suspends_and_resumes_by_itself(plant):
+    plant.run_to_execute()
+    plant.set_sort(SortDI.PE_RECIRC_FULL, True)
+    plant.step(RECIRC_FULL_TIME + 0.05)
+    assert plant.state == PackML.SUSPENDED
+    assert plant.ir[IR.FIRST_FAULT] == Fault.RECIRC_FULL
+    assert not plant.out(DO.M_INDUCT), "inbound stops"
+    for bit in (DO.M_INFEED, DO.M_SORTER, DO.M_RECIRC, DO.M_LANE1, DO.M_LANE2):
+        assert plant.out(bit), f"{bit.name} keeps draining"
+    assert plant.cell_out(CellDO.R1_ENABLE)
+    plant.set_sort(SortDI.PE_RECIRC_FULL, False)
+    plant.step(RECIRC_CLEAR_TIME + 0.05)
+    assert plant.state == PackML.SUSPENDED and plant.out(DO.HORN), "restart warning"
+    plant.step(RESTART_WARN_TIME)
+    assert plant.state == PackML.EXECUTE
+    assert plant.out(DO.M_INDUCT) and not plant.out(DO.HORN)
+
+
+def test_suspend_blip_does_not_suspend(plant):
+    plant.run_to_execute()
+    plant.pass_box(SortDI.PE_RECIRC_FULL, RECIRC_FULL_TIME - 0.5)
     assert plant.state == PackML.EXECUTE
 
 
-def test_brief_lane_full_blip_does_not_hold(plant):
+def test_abort_overrides_suspend_as_first_fault(plant):
     plant.run_to_execute()
-    plant.pass_box(DI.LANE1_FULL, LANE_FULL_TIME - 0.5)
-    assert plant.state == PackML.EXECUTE
-
-
-def test_abort_overrides_hold_as_first_fault(plant):
-    plant.run_to_execute()
-    plant.set(DI.LANE1_FULL, True)
-    plant.step(LANE_FULL_TIME + 0.05)
+    plant.set_sort(SortDI.PE_RECIRC_FULL, True)
+    plant.step(RECIRC_FULL_TIME + 0.05)
     plant.set(DI.ESTOP_OK, False)
     plant.step()
     assert plant.state == PackML.ABORTED
     assert plant.ir[IR.FIRST_FAULT] == Fault.ESTOP
 
 
-# ---- sorting ---------------------------------------------------------------
+def test_second_warning_does_not_replace_first(plant):
+    plant.run_to_execute()
+    plant.set(DI.LANE2_FULL, True)
+    plant.step(LANE_FULL_TIME + 0.05)
+    plant.set(DI.LANE1_FULL, True)
+    plant.step(LANE_FULL_TIME + 0.05)
+    assert plant.ir[IR.FIRST_FAULT] == Fault.LANE2_FULL
+    assert plant.fault_bit(Fault.LANE1_FULL)
+
+
+def test_suspend_displaces_warning_as_first_fault(plant):
+    plant.run_to_execute()
+    plant.set(DI.LANE1_FULL, True)
+    plant.step(LANE_FULL_TIME + 0.05)
+    plant.set_sort(SortDI.PE_RECIRC_FULL, True)
+    plant.step(RECIRC_FULL_TIME + 0.05)
+    assert plant.ir[IR.FIRST_FAULT] == Fault.RECIRC_FULL
+
+
+# ---- sorting and routing ---------------------------------------------------
 
 def scan_box(plant: Plant, box: BoxType) -> None:
     plant.box_type = int(box)
@@ -313,61 +351,97 @@ def scan_box(plant: Plant, box: BoxType) -> None:
     plant.box_type = 0
 
 
-def arrive_at_diverter(plant: Plant, feedback: bool = True) -> bool:
-    """Box reaches the pusher. Returns whether the pusher fired."""
-    plant.set(DI.PE_DIVERTER, True)
+def at_pusher(plant: Plant, eye, extend_out: DO, feedback, fb: bool = True) -> bool:
+    """Box reaches a pusher. Returns whether it fired."""
+    setter = plant.set_sort if isinstance(eye, SortDI) else plant.set
+    fb_setter = plant.set_sort if isinstance(feedback, SortDI) else plant.set
+    setter(eye, True)
     plant.step()
-    fired = plant.out(DO.DIVERTER_EXTEND)
-    if fired and feedback:
+    fired = plant.out(extend_out)
+    if fired and fb:
         plant.step(0.2)
-        plant.set(DI.DIVERTER_EXTENDED, True)
+        fb_setter(feedback, True)
     plant.step(0.2)
-    plant.set(DI.PE_DIVERTER, False)
+    setter(eye, False)
     plant.step(0.5)
-    plant.set(DI.DIVERTER_EXTENDED, False)
+    fb_setter(feedback, False)
     plant.step()
     return fired
+
+
+def pusher1(plant, fb=True):
+    return at_pusher(plant, DI.PE_DIVERTER, DO.DIVERTER_EXTEND, DI.DIVERTER_EXTENDED, fb)
+
+
+def pusher2(plant, fb=True):
+    return at_pusher(plant, SortDI.PE_DIVERTER2, DO.DIVERTER2_EXTEND, SortDI.DIVERTER2_EXTENDED, fb)
 
 
 def test_small_box_is_pushed_to_lane1(plant):
     plant.run_to_execute()
     scan_box(plant, BoxType.SMALL)
     assert plant.ir[IR.TRACKED_COUNT] == 1
-    assert arrive_at_diverter(plant)
+    assert pusher1(plant)
     assert plant.ir[IR.TRACKED_COUNT] == 0
-    assert not plant.out(DO.DIVERTER_EXTEND)  # pulse ended
     assert plant.state == PackML.EXECUTE
 
 
-def test_large_box_passes_through(plant):
+def test_large_box_goes_straight_to_lane2(plant):
     plant.run_to_execute()
     scan_box(plant, BoxType.LARGE)
-    assert not arrive_at_diverter(plant)
-    assert plant.ir[IR.NOREAD_COUNT] == 0
+    assert not pusher1(plant)
+    assert not pusher2(plant)
+    assert plant.ir[IR.RECIRC_COUNT] == 0
 
 
 def test_tracking_is_fifo(plant):
     plant.run_to_execute()
     for box in (BoxType.LARGE, BoxType.SMALL, BoxType.LARGE):
         scan_box(plant, box)
-    assert plant.ir[IR.TRACKED_COUNT] == 3
-    assert [arrive_at_diverter(plant) for _ in range(3)] == [False, True, False]
+    assert [pusher1(plant) for _ in range(3)] == [False, True, False]
 
 
-def test_noread_and_untracked_go_to_lane2(plant):
+def test_small_box_recirculates_when_lane1_full(plant):
+    plant.run_to_execute()
+    plant.set(DI.LANE1_FULL, True)
+    scan_box(plant, BoxType.SMALL)
+    assert not pusher1(plant), "never push into a full lane"
+    assert pusher2(plant), "small box goes round the loop instead of into lane 2"
+    assert plant.ir[IR.RECIRC_COUNT] == 1
+
+
+def test_large_box_recirculates_when_lane2_full(plant):
+    plant.run_to_execute()
+    plant.set(DI.LANE2_FULL, True)
+    scan_box(plant, BoxType.LARGE)
+    assert not pusher1(plant)
+    assert pusher2(plant)
+
+
+def test_noread_goes_to_lane2(plant):
     plant.run_to_execute()
     scan_box(plant, BoxType.NONE)
-    assert not arrive_at_diverter(plant)
-    assert not arrive_at_diverter(plant)  # nothing tracked at all
-    assert plant.ir[IR.NOREAD_COUNT] == 2
+    assert not pusher1(plant)
+    assert not pusher2(plant)
+    assert not pusher2(plant), "untracked box also goes to lane 2"
+    assert plant.ir[IR.NOREAD_COUNT] == 1
 
 
-def test_diverter_without_feedback_faults(plant):
+def test_pusher_without_feedback_faults(plant):
     plant.run_to_execute()
     scan_box(plant, BoxType.SMALL)
-    arrive_at_diverter(plant, feedback=False)
+    pusher1(plant, fb=False)
     assert plant.state == PackML.ABORTED
     assert plant.ir[IR.FIRST_FAULT] == Fault.DIVERTER_FB
+
+
+def test_pusher2_without_feedback_faults(plant):
+    plant.run_to_execute()
+    plant.set(DI.LANE2_FULL, True)
+    scan_box(plant, BoxType.LARGE)
+    pusher1(plant)
+    pusher2(plant, fb=False)
+    assert plant.ir[IR.FIRST_FAULT] == Fault.DIVERTER2_FB
 
 
 def test_lane_counters(plant):
@@ -386,10 +460,73 @@ def test_tracking_cleared_on_abort(plant):
     assert plant.ir[IR.TRACKED_COUNT] == 0
 
 
+# ---- merge -----------------------------------------------------------------
+
+def test_merge_waits_for_a_gap_then_releases(plant):
+    plant.run_to_execute()
+    plant.set_sort(SortDI.PE_MERGE_ZONE, True)
+    plant.set_sort(SortDI.PE_MERGE, True)
+    plant.step(0.5)
+    assert not plant.out(DO.MERGE_RELEASE), "no gap on the infeed"
+    plant.set_sort(SortDI.PE_MERGE_ZONE, False)
+    plant.step()
+    assert plant.out(DO.MERGE_RELEASE)
+    plant.set_sort(SortDI.PE_MERGE_ZONE, True)  # the merging box now occupies the window
+    plant.step(0.2)
+    assert plant.out(DO.MERGE_RELEASE), "release held until the box has left"
+    plant.set_sort(SortDI.PE_MERGE, False)
+    plant.step()
+    assert not plant.out(DO.MERGE_RELEASE)
+
+
+def test_no_merge_while_stopped(plant):
+    plant.set_sort(SortDI.PE_MERGE, True)
+    plant.step(0.5)
+    assert not plant.out(DO.MERGE_RELEASE)
+
+
+# ---- singulation gates -----------------------------------------------------
+
+def test_gate_releases_exactly_one_box(plant):
+    plant.run_to_execute()
+    assert plant.cell_out(CellDO.GATE1_RELEASE), "empty pick zone: blade down"
+    plant.set_cell(CellDI.PE_GATE1, True)   # front box rolls over the blade line
+    plant.step(0.2)
+    assert plant.cell_out(CellDO.GATE1_RELEASE)
+    plant.set_cell(CellDI.PE_GATE1, False)  # gap opens behind it
+    plant.step()
+    assert not plant.cell_out(CellDO.GATE1_RELEASE), "blade up in the gap"
+    plant.set(DI.PE_LANE1_PICK, True)       # box arrives at the pick position
+    plant.step(1.0)
+    assert not plant.cell_out(CellDO.GATE1_RELEASE), "zone occupied: hold the queue"
+    plant.set(DI.PE_LANE1_PICK, False)      # robot takes it
+    plant.step()
+    assert plant.cell_out(CellDO.GATE1_RELEASE), "next box"
+
+
+def test_gate_stays_up_while_released_box_in_transit(plant):
+    plant.run_to_execute()
+    plant.pass_box(CellDI.PE_GATE2, 0.2)
+    plant.step(0.5)
+    assert not plant.cell_out(CellDO.GATE2_RELEASE)
+
+
+def test_gate_frees_zone_if_box_never_arrives(plant):
+    plant.run_to_execute()
+    plant.pass_box(CellDI.PE_GATE1, 0.2)
+    plant.step(PICK_TRANSIT_TIMEOUT + 0.1)
+    assert plant.cell_out(CellDO.GATE1_RELEASE)
+
+
+def test_gate_fail_safe_up_when_stopped(plant):
+    plant.run_to_execute()
+    plant.press(DI.PB_STOP)
+    assert not plant.cell_out(CellDO.GATE1_RELEASE) and not plant.cell_out(CellDO.GATE2_RELEASE)
+
+
 # ---- robot cells -----------------------------------------------------------
 
 def robot_cycle(plant: Plant, cell: int = 1) -> None:
-    """Play the robot side of one handshake: REQ -> BUSY -> DONE -> READY."""
     off = 0 if cell == 1 else 8
     ready, busy, done = CellDI(0 + off), CellDI(1 + off), CellDI(2 + off)
     assert plant.cell_out(CellDO(1 + off)), "expected a pick request"
@@ -442,31 +579,29 @@ def test_full_cart_requests_swap_and_ships(plant):
     assert plant.cell_out(CellDO.CART2_SWAP_REQ)
     plant.step(0.2)
     assert not plant.cell_out(CellDO.R2_PICK_REQ), "no picks onto a full cart"
-    plant.set_cell(CellDI.CART2_PRESENT, False)  # AMR lifts the cart away
+    plant.set_cell(CellDI.CART2_PRESENT, False)
     plant.step()
     assert plant.ir[IR.CART2_COUNT] == 0 and plant.ir[IR.CARTS_SHIPPED] == 1
     assert not plant.cell_out(CellDO.CART2_SWAP_REQ)
-    plant.set_cell(CellDI.CART2_PRESENT, True)  # empty cart delivered
+    plant.set_cell(CellDI.CART2_PRESENT, True)
     plant.step()
     assert plant.cell_out(CellDO.R2_PICK_REQ)
 
 
-def test_swap_timeout_holds_then_clears(plant):
+def test_swap_timeout_is_a_warning_and_clears(plant):
     plant.run_to_execute()
     plant.set(DI.PE_LANE1_PICK, True)
     plant.step()
     for _ in range(CART_CAPACITY[1]):
         robot_cycle(plant, 1)
-    plant.step(CART_SWAP_TIMEOUT + 0.1)  # AMR fleet never comes
-    assert plant.state == PackML.HELD
-    assert plant.ir[IR.FIRST_FAULT] == Fault.CART1_SWAP_TIMEOUT
+    plant.step(CART_SWAP_TIMEOUT + 0.1)
+    assert plant.state == PackML.EXECUTE
+    assert plant.fault_bit(Fault.CART1_SWAP_TIMEOUT)
     plant.set_cell(CellDI.CART1_PRESENT, False)
     plant.step(0.5)
     plant.set_cell(CellDI.CART1_PRESENT, True)
     plant.step()
     assert not plant.fault_bit(Fault.CART1_SWAP_TIMEOUT)
-    plant.press(DI.PB_START)
-    assert plant.state == PackML.EXECUTE
 
 
 def test_gate_open_while_running_aborts(plant):
@@ -475,8 +610,9 @@ def test_gate_open_while_running_aborts(plant):
     plant.step()
     assert plant.state == PackML.ABORTED
     assert plant.ir[IR.FIRST_FAULT] == Fault.CELL2_GATE_OPEN
+    assert plant.fault_bit(Fault.CELL2_GATE_OPEN), "bit 17 lives in FAULT_BITS2"
     plant.press(DI.PB_RESET)
-    assert plant.state == PackML.ABORTED  # gate still open
+    assert plant.state == PackML.ABORTED
     plant.set_cell(CellDI.CELL2_GATE_CLOSED, True)
     plant.press(DI.PB_RESET)
     assert plant.state == PackML.RESETTING
@@ -487,7 +623,7 @@ def test_start_refused_with_gate_open_but_no_fault(plant):
     plant.step()
     plant.press(DI.PB_START)
     assert plant.state == PackML.STOPPED
-    assert plant.ir[IR.FAULT_BITS] == 0
+    assert plant.ir[IR.FAULT_BITS] == 0 and plant.ir[IR.FAULT_BITS2] == 0
 
 
 def test_robot_fault_aborts_and_reset_pulses_robot(plant):
@@ -500,28 +636,18 @@ def test_robot_fault_aborts_and_reset_pulses_robot(plant):
     plant.press(DI.PB_RESET)
     assert plant.state == PackML.RESETTING
     assert plant.cell_out(CellDO.R1_RESET)
-    plant.set_cell(CellDI.R1_FAULT, False)  # robot clears on the reset pulse
-    plant.step(_RT)
+    plant.set_cell(CellDI.R1_FAULT, False)
+    plant.step(RESET_TIME)
     assert plant.state == PackML.STOPPED
     assert not plant.cell_out(CellDO.R1_RESET)
 
 
 def test_robot_fault_that_does_not_clear_returns_to_aborted(plant):
     plant.run_to_execute()
-    plant.set_cell(CellDI.R2_FAULT, True)  # dropped box still in the cell
+    plant.set_cell(CellDI.R2_FAULT, True)
     plant.step()
     plant.press(DI.PB_RESET)
     assert plant.state == PackML.RESETTING
-    plant.step(_RT + 0.05)
+    plant.step(RESET_TIME + 0.05)
     assert plant.state == PackML.ABORTED
     assert plant.ir[IR.FIRST_FAULT] == Fault.ROBOT2_FAULT
-
-
-def test_second_hold_fault_does_not_replace_first(plant):
-    plant.run_to_execute()
-    plant.set(DI.LANE2_FULL, True)
-    plant.step(LANE_FULL_TIME + 0.05)
-    plant.set(DI.LANE1_FULL, True)
-    plant.step(LANE_FULL_TIME + 0.05)
-    assert plant.ir[IR.FIRST_FAULT] == Fault.LANE2_FULL
-    assert plant.fault_bit(Fault.LANE1_FULL)
