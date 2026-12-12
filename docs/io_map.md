@@ -26,7 +26,7 @@ words. The client only needs FC3/FC4 to read and FC16 to write; FC6 is used to
 write a single word.
 
 Codesys device settings this map assumes (Modbus TCP Slave Device > General):
-holding registers = 5, writable; input registers = 12. The `%IW`/`%QW` base
+holding registers = 6, writable; input registers = 16. The `%IW`/`%QW` base
 address is assigned by Codesys; record it in `plc/README.md` after the first
 build. Below, `%IW+n` means "base input word + n".
 
@@ -35,10 +35,11 @@ build. Below, `%IW+n` means "base input word + n".
 | Address | Name | Type | Direction | Codesys | Meaning |
 |---|---|---|---|---|---|
 | HR0 | PLANT_DI | WORD (bits) | Plant → PLC | %IW+0 | Discrete inputs, see bit table |
-| HR1 | BOX_TYPE | UINT | Plant → PLC | %IW+1 | Type of box at the scanner: 0 = none/no-read, 1 = small/red, 2 = large/blue |
+| HR1 | BOX_TYPE | UINT | Plant → PLC | %IW+1 | Type of box at the scanner: 0 = none/no-read, 1 = small, 2 = large |
 | HR2 | BOX_ID | UINT | Plant → PLC | %IW+2 | Sequence number of the box at the scanner (diagnostics only) |
 | HR3 | PLANT_HEARTBEAT | UINT | Plant → PLC | %IW+3 | Incremented by the plant every tick, wraps at 65535 |
 | HR4 | PLANT_SPARE | UINT | Plant → PLC | %IW+4 | Reserved, write 0 |
+| HR5 | CELL_DI | WORD (bits) | Plant → PLC | %IW+5 | Robot cell and AMR status, see bit table |
 
 ### HR0 PLANT_DI bits
 
@@ -58,6 +59,27 @@ build. Below, `%IW+n` means "base input word + n".
 | HR0.11 | OL_INFEED | BOOL | Plant → PLC | Infeed motor overload relay tripped |
 | HR0.12 | OL_SORTER | BOOL | Plant → PLC | Sorter motor overload relay tripped |
 | HR0.13 | DIVERTER_EXTENDED | BOOL | Plant → PLC | Pusher at full-extend limit switch |
+| HR0.14 | PE_LANE1_PICK | BOOL | Plant → PLC | Box at lane 1 robot pick position (lane end) |
+| HR0.15 | PE_LANE2_PICK | BOOL | Plant → PLC | Box at lane 2 robot pick position (lane end) |
+
+### HR5 CELL_DI bits
+
+Bits 0-5 are cell 1 (lane 1), bits 8-13 the same signals for cell 2 (lane 2).
+
+| Bit | Name | Type | Direction | Meaning |
+|---|---|---|---|---|
+| HR5.0 | R1_READY | BOOL | Plant → PLC | Robot 1 at home, in auto, no fault, gate closed: can accept a pick request |
+| HR5.1 | R1_BUSY | BOOL | Plant → PLC | Robot 1 running a pick-and-place cycle |
+| HR5.2 | R1_DONE | BOOL | Plant → PLC | Robot 1 placed the box; held until the PLC drops R1_PICK_REQ |
+| HR5.3 | R1_FAULT | BOOL | Plant → PLC | Robot 1 controller fault (e.g. lost vacuum, box dropped) |
+| HR5.4 | CELL1_GATE_CLOSED | BOOL | Plant → PLC | Cell 1 safety gate closed and locked. Fail-safe: 1 = closed |
+| HR5.5 | CART1_PRESENT | BOOL | Plant → PLC | A cart is parked at the cell 1 place position |
+| HR5.8 | R2_READY | BOOL | Plant → PLC | Robot 2 ready (as R1_READY) |
+| HR5.9 | R2_BUSY | BOOL | Plant → PLC | Robot 2 busy |
+| HR5.10 | R2_DONE | BOOL | Plant → PLC | Robot 2 done |
+| HR5.11 | R2_FAULT | BOOL | Plant → PLC | Robot 2 fault |
+| HR5.12 | CELL2_GATE_CLOSED | BOOL | Plant → PLC | Cell 2 safety gate closed and locked |
+| HR5.13 | CART2_PRESENT | BOOL | Plant → PLC | Cart parked at the cell 2 place position |
 
 ## PLC → plant: input registers (client reads with FC4 every tick)
 
@@ -75,6 +97,10 @@ build. Below, `%IW+n` means "base input word + n".
 | IR9 | UPTIME_HI | UINT | PLC → Plant | %QW+9 | Seconds spent in Execute, high word |
 | IR10 | TRACKED_COUNT | UINT | PLC → Plant | %QW+10 | Boxes in the scanner→diverter tracking queue |
 | IR11 | NOREAD_COUNT | UINT | PLC → Plant | %QW+11 | Boxes sent to lane 2 because type was 0 or untracked |
+| IR12 | CELL_DO | WORD (bits) | PLC → Plant | %QW+12 | Robot cell and AMR commands, see bit table |
+| IR13 | CART1_COUNT | UINT | PLC → Plant | %QW+13 | Boxes placed on the cart at cell 1 |
+| IR14 | CART2_COUNT | UINT | PLC → Plant | %QW+14 | Boxes placed on the cart at cell 2 |
+| IR15 | CARTS_SHIPPED | UINT | PLC → Plant | %QW+15 | Full carts taken away by AMRs, both cells |
 
 ### IR0 PLC_DO bits
 
@@ -90,6 +116,19 @@ build. Below, `%IW+n` means "base input word + n".
 | IR0.7 | LAMP_RED | BOOL | PLC → Plant | Stack light red: Aborted (fault) |
 | IR0.8 | HORN | BOOL | PLC → Plant | Start-up warning horn (Starting state) |
 
+### IR12 CELL_DO bits
+
+| Bit | Name | Type | Direction | Meaning |
+|---|---|---|---|---|
+| IR12.0 | R1_ENABLE | BOOL | PLC → Plant | Robot 1 may move (line in Execute or Held). Off = robot halts in place |
+| IR12.1 | R1_PICK_REQ | BOOL | PLC → Plant | Box waiting at lane 1 pick position and cart has room: robot 1 pick it |
+| IR12.2 | R1_RESET | BOOL | PLC → Plant | Reset robot 1 controller fault (pulsed in Resetting) |
+| IR12.3 | CART1_SWAP_REQ | BOOL | PLC → Plant | Cart at cell 1 is full: AMR fleet, swap it for an empty one |
+| IR12.8 | R2_ENABLE | BOOL | PLC → Plant | Robot 2 may move |
+| IR12.9 | R2_PICK_REQ | BOOL | PLC → Plant | Robot 2 pick request |
+| IR12.10 | R2_RESET | BOOL | PLC → Plant | Reset robot 2 controller fault |
+| IR12.11 | CART2_SWAP_REQ | BOOL | PLC → Plant | Cart at cell 2 is full: swap it |
+
 ### PACKML_STATE values
 
 PackML state numbers (ISA-TR88.00.02). Only these six are used.
@@ -97,11 +136,11 @@ PackML state numbers (ISA-TR88.00.02). Only these six are used.
 | Value | State | Entered when |
 |---|---|---|
 | 2 | STOPPED | Power-up, Stop pressed, or Resetting finished |
-| 3 | STARTING | Start pressed in Stopped with no faults; horn sounds for 2 s |
+| 3 | STARTING | Start pressed in Stopped with no faults and both cell gates closed; horn sounds for 2 s |
 | 6 | EXECUTE | Starting finished, or Start pressed in Held with lanes clear |
 | 9 | ABORTED | Any abort-class fault (see fault_codes.md) |
 | 11 | HELD | A lane-full condition while in Execute |
-| 15 | RESETTING | Reset pressed in Aborted with every fault condition cleared; lasts 1 s |
+| 15 | RESETTING | Reset pressed in Aborted with every line fault condition cleared; pulses robot reset; lasts 1 s |
 
 ## Sorting rules
 
@@ -114,6 +153,40 @@ PackML state numbers (ISA-TR88.00.02). Only these six are used.
 - The pusher must reach `DIVERTER_EXTENDED` within 0.5 s of the command or
   fault 500 is raised.
 - Lane counts increment on the rising edge of `PE_LANE1_ENTRY` / `PE_LANE2_ENTRY`.
+
+## Robot cells and AMR carts
+
+Each lane ends in a palletizing cell: a robot arm picks boxes from the lane end
+and stacks them on a cart. When the cart is full an AMR (autonomous mobile
+robot) takes it out through a dock door and brings back an empty one.
+
+Who owns what, as on a real line:
+- **PLC**: line state, interlocks, the handshake with each robot, cart counts,
+  when a cart must be swapped, and every fault.
+- **Robot controller** (vendor system, simulated in Godot): the arm's motion
+  program. It moves only when `Rn_ENABLE` is on and starts a cycle only on
+  `Rn_PICK_REQ`.
+- **AMR fleet manager** (vendor system, simulated in Godot): routes AMRs when it
+  sees `CARTn_SWAP_REQ`.
+
+Robot handshake (per cell):
+1. PLC sets `Rn_PICK_REQ` when the line is in Execute or Held, a box is at the
+   pick photo-eye, the cart is present and not full, the gate is closed, and
+   the robot reports `Rn_READY`.
+2. Robot drops `READY`, sets `BUSY`, picks, places, returns home, then sets
+   `DONE` (held at least 0.15 s).
+3. On the rising edge of `DONE` the PLC counts the box onto the cart and drops
+   `PICK_REQ`. The robot then drops `DONE` and sets `READY`.
+4. If `Rn_ENABLE` drops mid-cycle (stop, abort) the robot halts where it is and
+   finishes the cycle when enabled again.
+
+Cart swap (per cell):
+- Capacity is 8 boxes at cell 1 (small boxes, 2 x 2 x 2) and 6 at cell 2
+  (large boxes, 2 per layer x 3).
+- When the count reaches capacity the PLC stops issuing picks and sets
+  `CARTn_SWAP_REQ`. When `CARTn_PRESENT` falls, the count resets to 0,
+  `CARTS_SHIPPED` + 1, and the request drops.
+- If no empty cart is present 60 s after the request, fault 610/611 holds the line.
 
 ## Timing parameters
 
@@ -128,3 +201,6 @@ PackML state numbers (ISA-TR88.00.02). Only these six are used.
 | DIVERT_PULSE | 0.6 s | Pusher extend time |
 | DIVERTER_FB_TIME | 0.5 s | Max time from extend command to extended feedback |
 | COMMS_TIMEOUT | 1.0 s | Plant heartbeat unchanged → fault 110 |
+| CART1_CAPACITY / CART2_CAPACITY | 8 / 6 boxes | Boxes per cart before a swap |
+| CART_SWAP_TIMEOUT | 60 s | Swap request to empty cart present → fault 610/611 |
+| ROBOT_DONE_MIN | 0.15 s | Minimum time the robot holds DONE |

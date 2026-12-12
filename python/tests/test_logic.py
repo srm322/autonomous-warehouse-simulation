@@ -14,7 +14,12 @@ from mock_plc.io_map import (
     LANE_FULL_TIME,
     RESET_TIME,
     START_WARN_TIME,
+    CART_CAPACITY,
+    CART_SWAP_TIMEOUT,
+    RESET_TIME as _RT,
     BoxType,
+    CellDI,
+    CellDO,
     Fault,
     PackML,
     get_bit,
@@ -31,6 +36,11 @@ class Plant:
         self.plc = LineController()
         self.t = 0.0
         self.inputs: set[DI] = {DI.ESTOP_OK}
+        # cells healthy by default: robots ready, gates closed, carts parked
+        self.cell: set[CellDI] = {
+            CellDI.R1_READY, CellDI.CELL1_GATE_CLOSED, CellDI.CART1_PRESENT,
+            CellDI.R2_READY, CellDI.CELL2_GATE_CLOSED, CellDI.CART2_PRESENT,
+        }
         self.box_type = 0
         self.hb = 0
         self.heartbeat_alive = True
@@ -42,6 +52,7 @@ class Plant:
             hr = [0] * HR_COUNT
             hr[HR.PLANT_DI] = sum(1 << int(b) for b in self.inputs)
             hr[HR.BOX_TYPE] = self.box_type
+            hr[HR.CELL_DI] = sum(1 << int(b) for b in self.cell)
             if self.heartbeat_alive:
                 self.hb = (self.hb + 1) & 0xFFFF
             hr[HR.PLANT_HEARTBEAT] = self.hb
@@ -65,6 +76,12 @@ class Plant:
 
     def out(self, bit: DO) -> bool:
         return get_bit(self.ir[IR.PLC_DO], bit)
+
+    def cell_out(self, bit: CellDO) -> bool:
+        return get_bit(self.ir[IR.CELL_DO], bit)
+
+    def set_cell(self, bit: CellDI, on: bool) -> None:
+        (self.cell.add if on else self.cell.discard)(bit)
 
     def fault_bit(self, fault: Fault) -> bool:
         return get_bit(self.ir[IR.FAULT_BITS], FAULT_BIT[fault])
@@ -314,7 +331,7 @@ def arrive_at_diverter(plant: Plant, feedback: bool = True) -> bool:
 
 def test_small_box_is_pushed_to_lane1(plant):
     plant.run_to_execute()
-    scan_box(plant, BoxType.SMALL_RED)
+    scan_box(plant, BoxType.SMALL)
     assert plant.ir[IR.TRACKED_COUNT] == 1
     assert arrive_at_diverter(plant)
     assert plant.ir[IR.TRACKED_COUNT] == 0
@@ -324,14 +341,14 @@ def test_small_box_is_pushed_to_lane1(plant):
 
 def test_large_box_passes_through(plant):
     plant.run_to_execute()
-    scan_box(plant, BoxType.LARGE_BLUE)
+    scan_box(plant, BoxType.LARGE)
     assert not arrive_at_diverter(plant)
     assert plant.ir[IR.NOREAD_COUNT] == 0
 
 
 def test_tracking_is_fifo(plant):
     plant.run_to_execute()
-    for box in (BoxType.LARGE_BLUE, BoxType.SMALL_RED, BoxType.LARGE_BLUE):
+    for box in (BoxType.LARGE, BoxType.SMALL, BoxType.LARGE):
         scan_box(plant, box)
     assert plant.ir[IR.TRACKED_COUNT] == 3
     assert [arrive_at_diverter(plant) for _ in range(3)] == [False, True, False]
@@ -347,7 +364,7 @@ def test_noread_and_untracked_go_to_lane2(plant):
 
 def test_diverter_without_feedback_faults(plant):
     plant.run_to_execute()
-    scan_box(plant, BoxType.SMALL_RED)
+    scan_box(plant, BoxType.SMALL)
     arrive_at_diverter(plant, feedback=False)
     assert plant.state == PackML.ABORTED
     assert plant.ir[IR.FIRST_FAULT] == Fault.DIVERTER_FB
@@ -363,7 +380,138 @@ def test_lane_counters(plant):
 
 def test_tracking_cleared_on_abort(plant):
     plant.run_to_execute()
-    scan_box(plant, BoxType.SMALL_RED)
+    scan_box(plant, BoxType.SMALL)
     plant.set(DI.ESTOP_OK, False)
     plant.step()
     assert plant.ir[IR.TRACKED_COUNT] == 0
+
+
+# ---- robot cells -----------------------------------------------------------
+
+def robot_cycle(plant: Plant, cell: int = 1) -> None:
+    """Play the robot side of one handshake: REQ -> BUSY -> DONE -> READY."""
+    off = 0 if cell == 1 else 8
+    ready, busy, done = CellDI(0 + off), CellDI(1 + off), CellDI(2 + off)
+    assert plant.cell_out(CellDO(1 + off)), "expected a pick request"
+    plant.set_cell(ready, False)
+    plant.set_cell(busy, True)
+    plant.step(0.5)
+    plant.set_cell(busy, False)
+    plant.set_cell(done, True)
+    plant.step(0.2)
+    assert not plant.cell_out(CellDO(1 + off)), "PLC must drop PICK_REQ after DONE"
+    plant.set_cell(done, False)
+    plant.set_cell(ready, True)
+    plant.step()
+
+
+def test_robots_enabled_only_when_line_can_run(plant):
+    assert not plant.cell_out(CellDO.R1_ENABLE)
+    plant.run_to_execute()
+    assert plant.cell_out(CellDO.R1_ENABLE) and plant.cell_out(CellDO.R2_ENABLE)
+
+
+def test_pick_handshake_counts_box_onto_cart(plant):
+    plant.run_to_execute()
+    assert not plant.cell_out(CellDO.R1_PICK_REQ)
+    plant.set(DI.PE_LANE1_PICK, True)
+    plant.step()
+    robot_cycle(plant, 1)
+    plant.set(DI.PE_LANE1_PICK, False)
+    plant.step()
+    assert plant.ir[IR.CART1_COUNT] == 1
+    assert not plant.cell_out(CellDO.R1_PICK_REQ)
+
+
+@pytest.mark.parametrize("missing", [CellDI.R1_READY, CellDI.CART1_PRESENT])
+def test_no_pick_without_ready_robot_or_cart(plant, missing):
+    plant.run_to_execute()
+    plant.set_cell(missing, False)
+    plant.set(DI.PE_LANE1_PICK, True)
+    plant.step(0.2)
+    assert not plant.cell_out(CellDO.R1_PICK_REQ)
+
+
+def test_full_cart_requests_swap_and_ships(plant):
+    plant.run_to_execute()
+    plant.set(DI.PE_LANE2_PICK, True)
+    plant.step()
+    for _ in range(CART_CAPACITY[2]):
+        robot_cycle(plant, 2)
+    assert plant.ir[IR.CART2_COUNT] == CART_CAPACITY[2]
+    assert plant.cell_out(CellDO.CART2_SWAP_REQ)
+    plant.step(0.2)
+    assert not plant.cell_out(CellDO.R2_PICK_REQ), "no picks onto a full cart"
+    plant.set_cell(CellDI.CART2_PRESENT, False)  # AMR lifts the cart away
+    plant.step()
+    assert plant.ir[IR.CART2_COUNT] == 0 and plant.ir[IR.CARTS_SHIPPED] == 1
+    assert not plant.cell_out(CellDO.CART2_SWAP_REQ)
+    plant.set_cell(CellDI.CART2_PRESENT, True)  # empty cart delivered
+    plant.step()
+    assert plant.cell_out(CellDO.R2_PICK_REQ)
+
+
+def test_swap_timeout_holds_then_clears(plant):
+    plant.run_to_execute()
+    plant.set(DI.PE_LANE1_PICK, True)
+    plant.step()
+    for _ in range(CART_CAPACITY[1]):
+        robot_cycle(plant, 1)
+    plant.step(CART_SWAP_TIMEOUT + 0.1)  # AMR fleet never comes
+    assert plant.state == PackML.HELD
+    assert plant.ir[IR.FIRST_FAULT] == Fault.CART1_SWAP_TIMEOUT
+    plant.set_cell(CellDI.CART1_PRESENT, False)
+    plant.step(0.5)
+    plant.set_cell(CellDI.CART1_PRESENT, True)
+    plant.step()
+    assert not plant.fault_bit(Fault.CART1_SWAP_TIMEOUT)
+    plant.press(DI.PB_START)
+    assert plant.state == PackML.EXECUTE
+
+
+def test_gate_open_while_running_aborts(plant):
+    plant.run_to_execute()
+    plant.set_cell(CellDI.CELL2_GATE_CLOSED, False)
+    plant.step()
+    assert plant.state == PackML.ABORTED
+    assert plant.ir[IR.FIRST_FAULT] == Fault.CELL2_GATE_OPEN
+    plant.press(DI.PB_RESET)
+    assert plant.state == PackML.ABORTED  # gate still open
+    plant.set_cell(CellDI.CELL2_GATE_CLOSED, True)
+    plant.press(DI.PB_RESET)
+    assert plant.state == PackML.RESETTING
+
+
+def test_start_refused_with_gate_open_but_no_fault(plant):
+    plant.set_cell(CellDI.CELL1_GATE_CLOSED, False)
+    plant.step()
+    plant.press(DI.PB_START)
+    assert plant.state == PackML.STOPPED
+    assert plant.ir[IR.FAULT_BITS] == 0
+
+
+def test_robot_fault_aborts_and_reset_pulses_robot(plant):
+    plant.run_to_execute()
+    plant.set_cell(CellDI.R1_FAULT, True)
+    plant.step()
+    assert plant.state == PackML.ABORTED
+    assert plant.ir[IR.FIRST_FAULT] == Fault.ROBOT1_FAULT
+    assert not plant.cell_out(CellDO.R1_ENABLE)
+    plant.press(DI.PB_RESET)
+    assert plant.state == PackML.RESETTING
+    assert plant.cell_out(CellDO.R1_RESET)
+    plant.set_cell(CellDI.R1_FAULT, False)  # robot clears on the reset pulse
+    plant.step(_RT)
+    assert plant.state == PackML.STOPPED
+    assert not plant.cell_out(CellDO.R1_RESET)
+
+
+def test_robot_fault_that_does_not_clear_returns_to_aborted(plant):
+    plant.run_to_execute()
+    plant.set_cell(CellDI.R2_FAULT, True)  # dropped box still in the cell
+    plant.step()
+    plant.press(DI.PB_RESET)
+    assert plant.state == PackML.RESETTING
+    plant.step(_RT + 0.05)
+    assert plant.state == PackML.ABORTED
+    assert plant.ir[IR.FIRST_FAULT] == Fault.ROBOT2_FAULT

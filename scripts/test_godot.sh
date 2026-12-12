@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end check from WSL: start the mock PLC, then run Godot (Windows, headless)
 # against it: the Modbus client test, then the plant autotest
-# (reset -> start -> sort 25 s -> e-stop -> recover -> injected jam -> fault 201).
+# (reset, start, run until a full cart ships, e-stop, robot vacuum loss and cell recovery, injected jam).
 #
 # GODOT  Windows console exe, as a WSL path (default: Godot 4.7.2 under C:\Users\<you>\Tools)
 # GODOT_PROJECT  Windows path of the Godot project (godot/ is bind-mounted from there)

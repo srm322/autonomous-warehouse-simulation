@@ -4,6 +4,7 @@
 extends SceneTree
 
 const ModbusClient := preload("res://scripts/modbus_client.gd")
+const IoMap := preload("res://scripts/io_map.gd")
 
 var client
 var steps: Array[Callable] = []
@@ -75,15 +76,15 @@ func _step_single_register() -> void:
 
 
 func _step_read_input() -> void:
-	client.read_input_registers(0, 12, func(ok, v, err):
-		_check(ok and v.size() == 12, "FC4 read IR0-11 (%d values) %s" % [v.size(), err])
+	client.read_input_registers(0, IoMap.IR_COUNT, func(ok, v, err):
+		_check(ok and v.size() == IoMap.IR_COUNT, "FC4 read all %d input registers (%d values) %s" % [IoMap.IR_COUNT, v.size(), err])
 		_check(ok and v[1] in [2, 3, 6, 9, 11, 15], "IR1 is a PackML state: %s" % (v[1] if ok else "-"))
 		_done())
 
 
 func _step_illegal_address() -> void:
-	client.read_input_registers(12, 1, func(ok, _v, err):
-		_check(not ok and err.contains("exception 2"), "FC4 past IR11 -> illegal data address (%s)" % err)
+	client.read_input_registers(IoMap.IR_COUNT, 1, func(ok, _v, err):
+		_check(not ok and err.contains("exception 2"), "FC4 past the last IR -> illegal data address (%s)" % err)
 		_done())
 
 

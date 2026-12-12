@@ -6,8 +6,12 @@ import socket
 import pytest
 from pymodbus.client import AsyncModbusTcpClient
 
-from mock_plc.io_map import DI, HR, HR_COUNT, IR, IR_COUNT, START_WARN_TIME, UNIT_ID, PackML
+from mock_plc.io_map import DI, HR, HR_COUNT, IR, IR_COUNT, START_WARN_TIME, UNIT_ID, CellDI, PackML
 from mock_plc.server import MockPlc
+
+HEALTHY_CELLS = sum(1 << int(b) for b in (
+    CellDI.R1_READY, CellDI.CELL1_GATE_CLOSED, CellDI.CART1_PRESENT,
+    CellDI.R2_READY, CellDI.CELL2_GATE_CLOSED, CellDI.CART2_PRESENT))
 
 
 def free_port() -> int:
@@ -31,6 +35,7 @@ async def write_plant(client, di_bits: set[DI], hb: int) -> None:
     hr = [0] * HR_COUNT
     hr[HR.PLANT_DI] = sum(1 << int(b) for b in di_bits)
     hr[HR.PLANT_HEARTBEAT] = hb
+    hr[HR.CELL_DI] = HEALTHY_CELLS
     rr = await client.write_registers(0, hr, device_id=UNIT_ID)
     assert not rr.isError()
 
@@ -43,9 +48,10 @@ async def read_plc(client) -> list[int]:
 
 async def test_holding_register_write_reads_back(plc_and_client):
     _, client = plc_and_client
-    await client.write_registers(0, [1, 2, 3, 4, 5], device_id=UNIT_ID)
+    values = list(range(1, HR_COUNT + 1))
+    await client.write_registers(0, values, device_id=UNIT_ID)
     rr = await client.read_holding_registers(0, count=HR_COUNT, device_id=UNIT_ID)
-    assert rr.registers == [1, 2, 3, 4, 5]
+    assert rr.registers == values
 
 
 async def test_out_of_range_is_illegal_address(plc_and_client):

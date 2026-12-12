@@ -3,7 +3,7 @@
 import re
 from pathlib import Path
 
-from mock_plc.io_map import DI, DO, FAULT_BIT, HR, IR, Fault, PackML
+from mock_plc.io_map import DI, DO, FAULT_BIT, HR, IR, CellDI, CellDO, Fault, PackML
 
 DOCS = Path(__file__).resolve().parents[2] / "docs"
 
@@ -42,6 +42,14 @@ def test_output_bits_match_doc():
     assert bits == {f"IR0.{b.value}": b.name for b in DO}
 
 
+def test_cell_bits_match_doc():
+    text = (DOCS / "io_map.md").read_text()
+    hr5 = {k: v for k, v in _rows(text, "HR5").items() if "." in k}
+    ir12 = {k: v for k, v in _rows(text, "IR12").items() if "." in k}
+    assert hr5 == {f"HR5.{b.value}": b.name for b in CellDI}
+    assert ir12 == {f"IR12.{b.value}": b.name for b in CellDO}
+
+
 def test_packml_states_match_doc():
     text = (DOCS / "io_map.md").read_text()
     doc = dict(re.findall(r"^\|\s*(\d+)\s*\|\s*([A-Z]+)\s*\|", text, re.M))
@@ -55,7 +63,9 @@ def test_fault_codes_match_doc():
 
 
 def test_all_bits_fit_in_a_word():
-    assert max(DI) < 16 and max(DO) < 16 and max(FAULT_BIT.values()) < 16
+    for bits in (DI, DO, CellDI, CellDO):
+        assert max(bits) < 16
+    assert max(FAULT_BIT.values()) < 16
 
 
 # ---- Godot's copy of the map ------------------------------------------------
@@ -79,7 +89,9 @@ def _gd_const(name: str) -> str:
 def test_godot_enums_match_python():
     from mock_plc.io_map import BoxType
 
-    for name, enum in {"HR": HR, "IR": IR, "DI": DI, "DO": DO, "PackML": PackML, "BoxType": BoxType, "Fault": Fault}.items():
+    enums = {"HR": HR, "IR": IR, "DI": DI, "DO": DO, "CellDI": CellDI, "CellDO": CellDO,
+             "PackML": PackML, "BoxType": BoxType, "Fault": Fault}
+    for name, enum in enums.items():
         assert _gd_enum(name) == {m.name: m.value for m in enum}, name
 
 
@@ -93,3 +105,7 @@ def test_godot_counts_and_fault_bits_match_python():
     body = re.search(r"const FAULT_BIT := \{(.*?)\}", GODOT_MAP.read_text(), re.S).group(1)
     gd_bits = {int(k): int(v) for k, v in re.findall(r"(\d+):\s*(\d+)", body)}
     assert gd_bits == {f.value: b for f, b in FAULT_BIT.items()}
+    from mock_plc.io_map import CART_CAPACITY
+
+    assert int(_gd_const("CART1_CAPACITY")) == CART_CAPACITY[1]
+    assert int(_gd_const("CART2_CAPACITY")) == CART_CAPACITY[2]
