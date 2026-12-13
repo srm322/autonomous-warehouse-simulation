@@ -1,4 +1,4 @@
-# AmazonWareHouse: conveyor/sorter digital twin on a soft PLC
+# Autonomous Warehouse Simulation: delivery sort line digital twin on a soft PLC
 
 Work in progress. A 3D warehouse sort line (Godot 4) driven over Modbus TCP by
 a PLC program (Codesys), with a Python mock PLC for development and a
