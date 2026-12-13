@@ -41,6 +41,8 @@ from .io_map import (
     SELF_CLEARING,
     START_WARN_TIME,
     SUSPEND_FAULTS,
+    THROTTLE_CYCLE,
+    THROTTLE_ON,
     TRACK_MIN_1,
     TRACK_MIN_2,
     UNBLOCKED_TIME,
@@ -233,6 +235,7 @@ class LineController:
         # "push2" (no-read -> exception lane), "pass2" (on to lane 2)
         self.hold: str | None = None
         self._hold_box = BoxType.NONE
+        self._throttle_t = 0.0
         self._lane1_last = False
         self._lane2_last = False
         self._lane2_transit = 0        # boxes sent on to lane 2 not yet at its entry eye
@@ -596,10 +599,14 @@ class LineController:
 
         # ---- Outputs -------------------------------------------------
         restart_warning = self.state == PackML.SUSPENDED and self._unsuspend_since is not None
+        # induct throttling while a robot cell is down: half duty instead of flat out into a block
+        throttled = running and (self._cell_down(1) or self._cell_down(2))
+        self._throttle_t = (self._throttle_t + dt) % THROTTLE_CYCLE if throttled else 0.0
+        induct_on = running and (not throttled or self._throttle_t < THROTTLE_ON)
         sorter_moving = sort_running and self.hold is None
         self._outputs = pack_bits(
             {
-                DO.M_INDUCT: running,
+                DO.M_INDUCT: induct_on,
                 DO.M_INFEED: sort_running,
                 DO.M_SORTER: sorter_moving,
                 DO.M_EXCEPT: sort_running,

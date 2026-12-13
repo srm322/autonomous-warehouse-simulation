@@ -15,6 +15,8 @@ from mock_plc.io_map import (
     JAM_TIME,
     LANE_FULL_TIME,
     LANE_EMPTY_TIME,
+    THROTTLE_CYCLE,
+    THROTTLE_ON,
     TRACK_MIN_1,
     TRACK_MIN_2,
     BLOCKED_TIME,
@@ -856,3 +858,26 @@ def test_untracked_box_after_abort_goes_to_problem_solve(plant):
     assert plant.ir[IR.NOREAD_COUNT] == 1
     plant.step(TRACK_MIN_1)
     assert pusher1(plant), "the scanned box keeps its own entry"
+
+
+
+def test_induct_throttles_while_a_cell_is_down(plant):
+    """One cell can only take about half the flow: the induct runs half the time instead of
+    running flat out into a blocked sorter."""
+    plant.run_to_execute()
+    assert plant.out(DO.M_INDUCT)
+    plant.set_cell(CellDI.R1_FAULT, True)
+    plant.step()
+    on = 0
+    total = int(THROTTLE_CYCLE * 2 / 0.01)
+    for _ in range(total):
+        plant.step()
+        on += plant.out(DO.M_INDUCT)
+    assert abs(on / total - THROTTLE_ON / THROTTLE_CYCLE) < 0.05
+    assert plant.out(DO.M_INFEED) and plant.out(DO.M_SORTER), "only the induct is metered"
+    plant.set_cell(CellDI.R1_FAULT, False)
+    plant.set_cell(CellDI.CELL1_RESET, True)
+    plant.step(0.1)
+    plant.set_cell(CellDI.CELL1_RESET, False)
+    plant.step(0.6)
+    assert plant.out(DO.M_INDUCT), "full flow once the cell is back"

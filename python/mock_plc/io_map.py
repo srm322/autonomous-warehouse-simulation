@@ -220,6 +220,11 @@ FIFO_DEPTH = 16
 # pusher 1 -> pusher 2 is 1.5 m). An edge with no entry that old is an untracked box (e.g. one
 # that was already past the scanner when an abort cleared tracking) and goes to problem solve.
 TRACK_MIN_1 = 1.2
+# Induct throttling: with a robot cell down the line can only palletize about half the flow, so the
+# induct runs THROTTLE_ON seconds out of every THROTTLE_CYCLE instead of running flat out into a
+# blocked sorter and suspending.
+THROTTLE_CYCLE = 6.0
+THROTTLE_ON = 3.0
 TRACK_MIN_2 = 0.4
 CART_CAPACITY = {1: 6, 2: 6}  # both cells stack the same 2-per-layer pattern and take either size
 CART_SWAP_TIMEOUT = 60.0

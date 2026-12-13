@@ -226,6 +226,9 @@ PackML state numbers (ISA-TR88.00.02). Only these six are used.
 - The sorter keeps running while the pushers stroke. While a box is held at a
   pusher for its destination, the sorter is stopped and the infeed accumulates
   behind the metering belt.
+- While a robot cell is down the induct is throttled: it runs 3 s out of every
+  6 s, about what one cell can palletize, instead of feeding flat out into a
+  blocked sorter. Full flow resumes as soon as both cells are up.
 - If a hold lasts 2 s the line goes Suspended (fault 303): only the induct
   stops. When the sorter has flowed again for 3 s, the horn sounds for 2 s and
   the line resumes.

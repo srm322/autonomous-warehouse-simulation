@@ -344,6 +344,10 @@ func _ready() -> void:
 	plc_ir.fill(0)
 	mats = Look.build_materials()
 	_build_world()
+	if args.has("audit-routes"):
+		_audit_routes()
+		get_tree().quit(0)
+		return
 	_log("Plant started, PLC at %s:%d" % [host, port])
 
 
@@ -1621,6 +1625,7 @@ func _make_cart(pos: Vector3) -> Cart:
 	var cart := Cart.new()
 	cart.node = Node3D.new()
 	cart.node.set_meta("cart", cart)
+	cart.node.add_to_group("cart")
 	add_child(cart.node)
 	cart.node.global_position = pos
 	Look.box(cart.node, Vector3(1.2, 0.04, 1.2), Vector3(0, CART_DECK_TOP - 0.02, 0), mats.cart_deck)
@@ -1997,6 +2002,7 @@ func _build_building() -> void:
 	_wall_along_z(x0 - 0.15, z0, z1, h, [[-0.75, 0.75, 1.9], [-4.3, -3.4, 1.4]], true)
 	_wall_along_z(x1 + 0.15, z0, z1, h, [[5.6, 8.4, 3.4], [-4.3, -1.5, 3.4]], false)
 	for p in [Vector2(-6, -7.6), Vector2(2, -7.6), Vector2(10, -7.6), Vector2(18.6, -7.6), Vector2(9, 5), Vector2(-6, 6.5)]:
+		static_obstacles.append([Rect2(p.x - 0.21, p.y - 0.21, 0.42, 0.42), "building column"])
 		Look.box(self, Vector3(0.32, h, 0.32), Vector3(p.x, h / 2.0, p.y), mats.frame)
 		Look.box(self, Vector3(0.42, 1.2, 0.42), Vector3(p.x, 0.6, p.y), mats.yellow)
 	for x in [-6.0, 2.0, 10.0, 16.0]:
@@ -2106,6 +2112,13 @@ func _track_yaw(track: int) -> float:
 func _build_conveyor(track: int) -> void:
 	var spec: Dictionary = TRACKS[track]
 	var length: float = spec.length
+	var c0: Vector3 = spec.start
+	var c1: Vector3 = c0 + (spec.dir as Vector3) * length
+	var across := Vector3(-(spec.dir as Vector3).z, 0, (spec.dir as Vector3).x) * 0.45
+	var r := Rect2(Vector2(c0.x, c0.z), Vector2.ZERO)
+	for p: Vector3 in [c0 + across, c0 - across, c1 + across, c1 - across]:
+		r = r.expand(Vector2(p.x, p.z))
+	static_obstacles.append([r, "conveyor " + str(TRACK_NAMES[track])])
 	var root := Node3D.new()
 	root.position = spec.start
 	root.rotation.y = _track_yaw(track)  # local +X follows the track
@@ -2296,6 +2309,7 @@ func _build_cell(n: int) -> void:
 	var robot := RobotArm.new()
 	add_child(robot)
 	robot.global_position = spec.robot
+	static_obstacles.append([Rect2(spec.robot.x - 0.35, spec.robot.z - 0.35, 0.7, 0.7), "robot %d base" % n])
 	robot.setup(mats, n, spec.home_dir)
 	robot.take_box = func(): return _robot_take_box(n)
 	robot.box_node_of = func(b): return b.node
@@ -2427,6 +2441,7 @@ func _side_point(a: Vector3, along_x: bool, t: float) -> Vector3:
 func _fence_run(a: Vector3, along_x: bool, lo: float, hi: float) -> void:
 	if hi - lo < 0.05:
 		return
+	static_obstacles.append([Rect2(lo, a.z - 0.05, hi - lo, 0.1) if along_x else Rect2(a.x - 0.05, lo, 0.1, hi - lo), "cell fence"])
 	var count := maxi(1, ceili((hi - lo) / 1.5))
 	var step := (hi - lo) / count
 	for i in count + 1:
@@ -2696,9 +2711,12 @@ func _box_where(id: int) -> String:
 
 ## Every box is a solid. Flags any two boxes (belts, pushers, grippers, carts) whose volumes overlap by > 1 cm.
 var amr_clashes := {}
+var static_hits := {}
+var static_obstacles: Array = []   # [Rect2 footprint on the floor (x, z), name]: fences, conveyors, pillars, robot bases
 
 
 func _check_overlaps() -> void:
+	_check_amr_statics()
 	# AMRs: bodies are 0.82 m square; closer than 0.84 m centre to centre side by side means contact
 	for i in fleet.size():
 		for j in range(i + 1, fleet.size()):
@@ -2738,6 +2756,70 @@ func _check_overlaps() -> void:
 					overlap_pairs[key] = desc
 					if overlap_pairs.size() <= 12:
 						print("OVERLAP ", desc)
+
+
+## AMRs against the fixed plant (fences, conveyors, columns, robot bases) and a carried cart against
+## parked carts. An AMR body is a 0.84 m circle (it turns on the spot); a cart keeps its heading and is
+## a 1.24 m square. An empty AMR under a parked cart is normal (that is how it picks one up).
+func _check_amr_statics() -> void:
+	var parked: Array[Rect2] = []
+	for node in get_tree().get_nodes_in_group("cart"):
+		var cn := node as Node3D
+		if not cn.get_parent() is Amr:
+			var p := cn.global_position
+			parked.append(Rect2(p.x - 0.62, p.z - 0.62, 1.24, 1.24))
+	for rec in fleet:
+		var u: Node3D = rec.unit
+		var c := Vector2(u.global_position.x, u.global_position.z)
+		var carrying: bool = u.get("cargo") != null
+		for ob in static_obstacles:
+			var r: Rect2 = ob[0]
+			var hit := false
+			if carrying:
+				hit = r.intersects(Rect2(c.x - 0.6, c.y - 0.6, 1.2, 1.2))   # 2 cm grace on each side
+			else:
+				var q := Vector2(clampf(c.x, r.position.x, r.end.x), clampf(c.y, r.position.y, r.end.y))
+				hit = q.distance_to(c) < 0.4
+			if hit:
+				_static_hit(rec, str(ob[1]), carrying)
+		if carrying:
+			for pr in parked:
+				if pr.intersects(Rect2(c.x - 0.6, c.y - 0.6, 1.2, 1.2)):
+					_static_hit(rec, "a parked cart at (%.1f, %.1f)" % [pr.get_center().x, pr.get_center().y], true)
+
+
+## --audit-routes: walk every edge of the route network (no simulation) with an AMR footprint, and
+## with a cart footprint on every edge outside the charger lanes, and report what it would touch.
+func _audit_routes() -> void:
+	var bad := 0
+	for e: Array in NAV_EDGES:
+		var a: Vector3 = NAV[e[0]]
+		var b: Vector3 = NAV[e[1]]
+		var cart_ok: bool = not (e[0] in SPINE or e[1] in SPINE or e[0] in PADS or e[1] in PADS)
+		var steps := maxi(2, int(a.distance_to(b) / 0.05))
+		var hits := {}
+		for k in steps + 1:
+			var p := a.lerp(b, float(k) / steps)
+			var c := Vector2(p.x, p.z)
+			for ob in static_obstacles:
+				var r: Rect2 = ob[0]
+				var q := Vector2(clampf(c.x, r.position.x, r.end.x), clampf(c.y, r.position.y, r.end.y))
+				if q.distance_to(c) < 0.4:
+					hits["AMR vs " + str(ob[1])] = true
+				elif cart_ok and r.intersects(Rect2(c.x - 0.6, c.y - 0.6, 1.2, 1.2)):
+					hits["cart vs " + str(ob[1])] = true
+		for h in hits:
+			print("ROUTE AUDIT %s-%s: %s" % [e[0], e[1], h])
+			bad += 1
+	print("ROUTE AUDIT done: %d edges, %d obstacles, %d problem(s)" % [NAV_EDGES.size(), static_obstacles.size(), bad])
+
+
+func _static_hit(rec: Dictionary, what: String, carrying: bool) -> void:
+	var key := "%s-%s" % [rec.name, what]
+	if static_hits.has(key):
+		return
+	static_hits[key] = true
+	print("STATIC HIT t=%.2f %s%s touches %s at node %s" % [sim_time, rec.name, " (with cart)" if carrying else "", what, rec.node])
 
 
 func _obb_overlap(a: Dictionary, b: Dictionary, tol: float) -> bool:
@@ -2856,7 +2938,7 @@ func _soak_step() -> void:
 	if sim_time > soak_len:
 		var state: int = plc_ir[IR.PACKML_STATE]
 		var shipped_late: int = plc_ir[IR.CARTS_SHIPPED] - soak_shipped_mid
-		var ok: bool = (overlap_pairs.is_empty() and amr_clashes.is_empty() and wrong_cart == 0 and cart_mismatch == 0
+		var ok: bool = (overlap_pairs.is_empty() and amr_clashes.is_empty() and static_hits.is_empty() and wrong_cart == 0 and cart_mismatch == 0
 			and not soak_saw_abort and repairs_done >= 2 and techs.is_empty() and shipped_late > 0
 			and soak_exec_late >= 0.6 * soak_time_late)
 		print("SOAK done: %.0f s, state %s (first fault %d), lane1=%d lane2=%d except=%d shipped=%d loaded=%d, AMR faults=%d repairs=%d detours=%d shipped_last_quarter=%d running_last_quarter=%d%%, ps back=%d out=%d, suspended seen=%s aborted=%s, boxes %d, overlapping pairs %d, AMR clashes %d -> %s" % [
@@ -2976,6 +3058,9 @@ func _scenario_end(ok: bool, why: String) -> void:
 	if ok and not overlap_pairs.is_empty():
 		ok = false
 		why = "boxes interpenetrated"
+	if ok and not static_hits.is_empty():
+		ok = false
+		why = "an AMR or its cart touched the plant (see STATIC HIT lines)"
 	if ok and not amr_clashes.is_empty():
 		ok = false
 		why = "AMRs touched"
@@ -3101,6 +3186,9 @@ func _autotest_end(ok: bool, why: String) -> void:
 	if ok and not overlap_pairs.is_empty():
 		ok = false
 		why = "boxes interpenetrated (see OVERLAP lines)"
+	if ok and not static_hits.is_empty():
+		ok = false
+		why = "an AMR or its cart touched the plant (see STATIC HIT lines)"
 	_at("PASS" if ok else "FAIL: " + why)
 	autotest = false
 	get_tree().quit(0 if ok else 1)
