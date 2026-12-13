@@ -1,8 +1,8 @@
 ## AMR drive unit: drives under a cart, lifts it, carries it along a route.
 ##
 ## AMRs and their fleet manager are vendor systems. The PLC only raises
-## CARTn_SWAP_REQ and watches CARTn_PRESENT; routing, stockpiling and dock
-## hauling are the fleet's job, not line control logic.
+## CARTnX_SWAP_REQ and watches CARTnX_PRESENT (and is told FLEET_DEGRADED);
+## job queues, routing and dock hauling are the fleet's job, not line logic.
 ##
 ## Work is a queue of tasks: move (path), lift (cart), lower, wait (seconds),
 ## wait_until (Callable -> bool), call (Callable). Tasks may append more tasks.
@@ -16,6 +16,9 @@ const LIFT_TIME := 0.6    # s
 const LIFT_HEIGHT := 0.06
 
 var paused := false
+var speed_scale := 1.0         # < 1 while a failed unit limps to maintenance
+var faulted := false
+var driving := false           # moved this frame (battery drain)
 var tasks: Array[Dictionary] = []
 var cargo: Node3D = null       # cart node being carried
 var _cargo_yaw := 0.0
@@ -26,7 +29,7 @@ var _mats: Dictionary
 var label := ""
 
 
-## body_key: material for the body ("amr" orange = cell AMR, "amr_supply", "amr_dock").
+## body_key: material for the body ("amr" orange = cell AMR, "amr_dock" = dock robot).
 func setup(mats: Dictionary, name_text: String, body_key := "amr") -> void:
 	_mats = mats
 	label = name_text
@@ -63,6 +66,12 @@ func lower(done := Callable(), note := "lowering cart") -> void:
 	tasks.append({"type": "lower", "done": done, "note": note})
 
 
+## Drive a route chosen one waypoint at a time: next_wp() returns the next point (Vector3), null to
+## wait where it is (the way ahead is reserved by another unit), or true when the route is done.
+func follow(next_wp: Callable, note := "") -> void:
+	tasks.append({"type": "follow", "next": next_wp, "wp": null, "note": note})
+
+
 func wait(seconds: float, note := "waiting") -> void:
 	tasks.append({"type": "wait", "t": seconds, "note": note})
 
@@ -89,30 +98,30 @@ func attach(cart: Node3D) -> void:
 
 
 func step(dt: float) -> void:
-	_led.material_override = _mats.red if paused else (_mats.blue if tasks.is_empty() else _mats.green)
+	if faulted:
+		_led.material_override = _mats.red if fmod(Time.get_ticks_msec() / 1000.0, 0.5) < 0.25 else _mats.amber
+	else:
+		_led.material_override = _mats.red if paused else (_mats.blue if tasks.is_empty() else _mats.green)
+	driving = false
 	if paused or tasks.is_empty():
 		return
 	var t: Dictionary = tasks[0]
 	match t.type:
 		"move":
 			var path: Array = t.path
-			var target: Vector3 = path[t.i]
-			var to := Vector3(target.x - position.x, 0, target.z - position.z)
-			var dist := to.length()
-			if dist < 0.005:
+			if _drive(path[t.i], dt):
 				t.i += 1
 				if t.i >= path.size():
 					tasks.pop_front()
-			else:
-				var want := atan2(to.x, to.z)
-				var diff := wrapf(want - rotation.y, -PI, PI)
-				var max_turn := TURN_SPEED * dt
-				if absf(diff) > 0.02:
-					rotation.y += clampf(diff, -max_turn, max_turn)
-				else:
-					rotation.y = want
-					var d := minf(SPEED * dt, dist)
-					position += to / dist * d
+		"follow":
+			if t.wp == null:
+				var nxt = (t.next as Callable).call()
+				if nxt is bool:
+					tasks.pop_front()
+				elif nxt is Vector3:
+					t.wp = nxt
+			if t.wp != null and _drive(t.wp, dt):
+				t.wp = null
 		"lift":
 			if _lift == 0.0 and cargo == null:
 				cargo = t.cart
@@ -149,6 +158,24 @@ func step(dt: float) -> void:
 			fn.call()
 	_plate.position.y = 0.32 + _lift * LIFT_HEIGHT
 	_sync_cargo()
+
+
+## One step towards target: turn on the spot first, then drive straight. True once there.
+func _drive(target: Vector3, dt: float) -> bool:
+	var to := Vector3(target.x - position.x, 0, target.z - position.z)
+	var dist := to.length()
+	if dist < 0.005:
+		return true
+	driving = true
+	var want := atan2(to.x, to.z)
+	var diff := wrapf(want - rotation.y, -PI, PI)
+	var max_turn := TURN_SPEED * speed_scale * dt
+	if absf(diff) > 0.02:
+		rotation.y += clampf(diff, -max_turn, max_turn)
+	else:
+		rotation.y = want
+		position += to / dist * minf(SPEED * speed_scale * dt, dist)
+	return false
 
 
 func _sync_cargo() -> void:

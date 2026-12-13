@@ -22,6 +22,7 @@ const TRAVEL_MARGIN := 0.12  # clearance under the carried box at travel height
 var cell_id := 1
 var state := State.IDLE
 var enable := false
+var place_b := false        # PLC: place this cycle's box on cart station B (latched at cycle start)
 var pick_req := false
 var reset_cmd := false
 var gate_closed := true
@@ -30,11 +31,11 @@ var vacuum_fail_armed := false
 ## Supplied by the plant: Callables so the robot does not know plant internals.
 var take_box: Callable      # () -> Variant: box object at the pick position, removed from the lane, or null
 var box_node_of: Callable   # (box) -> Node3D
-var place_slot: Callable    # (index) -> Transform3D at the top of the target stack, or null if no cart/full
+var place_slot: Callable    # (station, index) -> Transform3D at the top of the target stack, or null if no cart/full
 var on_gripped: Callable    # (box) -> void: vacuum on, box now belongs to the robot
-var on_placed: Callable     # (box, index) -> void
+var on_placed: Callable     # (box, station, index) -> void
 var on_dropped: Callable    # (box, floor_position) -> void
-var cart_count: Callable    # () -> int
+var cart_count: Callable    # (station) -> int
 var clear_height: Callable  # () -> float: top of the tallest thing the carried box must pass over
 
 var tool := Vector3.ZERO    # tool tip, world space
@@ -44,6 +45,7 @@ var _seg_t := 0.0
 var _held = null
 var _held_yaw_off := 0.0
 var _place_index := 0
+var _station := 0
 var _done_since := 0.0
 var _clock := 0.0
 var _home := Vector3.ZERO
@@ -130,8 +132,18 @@ func step(dt: float, has_dropped_box: bool) -> void:
 	_solve()
 
 
+## Controller fault with no box in the gripper (servo / encoder fault). Only between cycles.
+func breakdown() -> bool:
+	if state != State.IDLE:
+		return false
+	state = State.FAULT
+	_update_led()
+	return true
+
+
 func _start_cycle() -> void:
-	var slot = place_slot.call(cart_count.call())
+	_station = 1 if place_b else 0
+	var slot = place_slot.call(_station, cart_count.call(_station))
 	if slot == null:
 		return
 	var box = take_box.call()
@@ -141,7 +153,7 @@ func _start_cycle() -> void:
 	var node: Node3D = box_node_of.call(box)
 	var box_h: float = box.height
 	_pick_point = node.global_position + Vector3(0, box_h / 2.0, 0)
-	_place_index = cart_count.call()
+	_place_index = cart_count.call(_station)
 	var place_tf: Transform3D = slot  # origin = top of the stack where the box goes
 	var place_top := place_tf.origin + Vector3(0, box_h, 0)
 	# box is gripped where it sits; it stays on the lane until the gripper closes
@@ -211,7 +223,7 @@ func _advance(dt: float) -> void:
 				on_gripped.call(_held)
 			"release":
 				if _held != null:
-					on_placed.call(_held, _place_index)
+					on_placed.call(_held, _station, _place_index)
 				_held = null
 		_segments.pop_front()
 		_seg_from = tool

@@ -14,9 +14,11 @@ from mock_plc.io_map import (
     IR,
     JAM_TIME,
     LANE_FULL_TIME,
-    PICK_TRANSIT_TIMEOUT,
-    RECIRC_CLEAR_TIME,
-    RECIRC_FULL_TIME,
+    LANE_EMPTY_TIME,
+    TRACK_MIN_1,
+    TRACK_MIN_2,
+    BLOCKED_TIME,
+    UNBLOCKED_TIME,
     RESET_TIME,
     RESTART_WARN_TIME,
     START_WARN_TIME,
@@ -42,8 +44,8 @@ class Plant:
         self.inputs: set[DI] = {DI.ESTOP_OK}
         # cells healthy by default: robots ready, gates closed, carts parked
         self.cell: set[CellDI] = {
-            CellDI.R1_READY, CellDI.CELL1_GATE_CLOSED, CellDI.CART1_PRESENT,
-            CellDI.R2_READY, CellDI.CELL2_GATE_CLOSED, CellDI.CART2_PRESENT,
+            CellDI.R1_READY, CellDI.CELL1_GATE_CLOSED, CellDI.CART1A_PRESENT, CellDI.CART1B_PRESENT,
+            CellDI.R2_READY, CellDI.CELL2_GATE_CLOSED, CellDI.CART2A_PRESENT, CellDI.CART2B_PRESENT,
         }
         self.sort: set[SortDI] = set()
         self.box_type = 0
@@ -128,7 +130,7 @@ def test_start_sequence_sounds_horn_then_runs(plant):
     plant.step(START_WARN_TIME)
     assert plant.state == PackML.EXECUTE
     assert not plant.out(DO.HORN)
-    for bit in (DO.M_INDUCT, DO.M_INFEED, DO.M_SORTER, DO.M_RECIRC, DO.M_LANE1, DO.M_LANE2, DO.LAMP_GREEN):
+    for bit in (DO.M_INDUCT, DO.M_INFEED, DO.M_SORTER, DO.M_EXCEPT, DO.M_LANE1, DO.M_LANE2, DO.LAMP_GREEN):
         assert plant.out(bit), bit.name
 
 
@@ -196,6 +198,14 @@ def test_start_ignored_while_aborted(plant):
 )
 def test_jam_detected_after_jam_time(plant, setter, eye, fault):
     plant.run_to_execute()
+    if eye == SortDI.PE_DIVERTER2:
+        # a tracked large box that should roll straight on to lane 2, but sticks at pusher 2
+        plant.box_type = int(BoxType.LARGE)
+        plant.pass_box(DI.PE_SCANNER)
+        plant.box_type = 0
+        plant.step(TRACK_MIN_1)
+        plant.pass_box(DI.PE_DIVERTER)
+        plant.step(TRACK_MIN_2)
     getattr(plant, setter)(eye, True)
     plant.step(JAM_TIME - 0.1)
     assert plant.state == PackML.EXECUTE
@@ -276,71 +286,33 @@ def test_plc_heartbeat_increments(plant):
     assert plant.ir[IR.PLC_HEARTBEAT] == (a + 1) & 0xFFFF
 
 
-# ---- warnings and Suspended ------------------------------------------------
+# ---- warnings, flow control and Suspended -----------------------------------
 
 def test_lane_full_is_a_warning_not_a_stop(plant):
     plant.run_to_execute()
-    plant.set(DI.LANE2_FULL, True)
+    plant.set(DI.PE_LANE2, True)
     plant.step(LANE_FULL_TIME + 0.05)
     assert plant.state == PackML.EXECUTE
     assert plant.fault_bit(Fault.LANE2_FULL)
-    assert plant.ir[IR.FIRST_FAULT] == Fault.LANE2_FULL
-    plant.set(DI.LANE2_FULL, False)
+    plant.set(DI.PE_LANE2, False)
     plant.step()
     assert not plant.fault_bit(Fault.LANE2_FULL) and plant.ir[IR.FIRST_FAULT] == 0
 
 
-def test_recirc_full_suspends_and_resumes_by_itself(plant):
-    plant.run_to_execute()
-    plant.set_sort(SortDI.PE_RECIRC_FULL, True)
-    plant.step(RECIRC_FULL_TIME + 0.05)
-    assert plant.state == PackML.SUSPENDED
-    assert plant.ir[IR.FIRST_FAULT] == Fault.RECIRC_FULL
-    assert not plant.out(DO.M_INDUCT), "inbound stops"
-    for bit in (DO.M_INFEED, DO.M_SORTER, DO.M_RECIRC, DO.M_LANE1, DO.M_LANE2):
-        assert plant.out(bit), f"{bit.name} keeps draining"
-    assert plant.cell_out(CellDO.R1_ENABLE)
-    plant.set_sort(SortDI.PE_RECIRC_FULL, False)
-    plant.step(RECIRC_CLEAR_TIME + 0.05)
-    assert plant.state == PackML.SUSPENDED and plant.out(DO.HORN), "restart warning"
-    plant.step(RESTART_WARN_TIME)
-    assert plant.state == PackML.EXECUTE
-    assert plant.out(DO.M_INDUCT) and not plant.out(DO.HORN)
-
-
-def test_suspend_blip_does_not_suspend(plant):
-    plant.run_to_execute()
-    plant.pass_box(SortDI.PE_RECIRC_FULL, RECIRC_FULL_TIME - 0.5)
-    assert plant.state == PackML.EXECUTE
-
-
-def test_abort_overrides_suspend_as_first_fault(plant):
-    plant.run_to_execute()
-    plant.set_sort(SortDI.PE_RECIRC_FULL, True)
-    plant.step(RECIRC_FULL_TIME + 0.05)
-    plant.set(DI.ESTOP_OK, False)
-    plant.step()
-    assert plant.state == PackML.ABORTED
-    assert plant.ir[IR.FIRST_FAULT] == Fault.ESTOP
+def test_except_full_is_a_warning(plant):
+    plant.set_sort(SortDI.PE_EXCEPT_FULL, True)
+    plant.step(2.1)
+    assert plant.fault_bit(Fault.EXCEPT_FULL) and plant.state == PackML.STOPPED
 
 
 def test_second_warning_does_not_replace_first(plant):
     plant.run_to_execute()
-    plant.set(DI.LANE2_FULL, True)
+    plant.set(DI.PE_LANE2, True)
     plant.step(LANE_FULL_TIME + 0.05)
-    plant.set(DI.LANE1_FULL, True)
+    plant.set(DI.PE_LANE1, True)
     plant.step(LANE_FULL_TIME + 0.05)
     assert plant.ir[IR.FIRST_FAULT] == Fault.LANE2_FULL
     assert plant.fault_bit(Fault.LANE1_FULL)
-
-
-def test_suspend_displaces_warning_as_first_fault(plant):
-    plant.run_to_execute()
-    plant.set(DI.LANE1_FULL, True)
-    plant.step(LANE_FULL_TIME + 0.05)
-    plant.set_sort(SortDI.PE_RECIRC_FULL, True)
-    plant.step(RECIRC_FULL_TIME + 0.05)
-    assert plant.ir[IR.FIRST_FAULT] == Fault.RECIRC_FULL
 
 
 # ---- sorting and routing ---------------------------------------------------
@@ -349,6 +321,7 @@ def scan_box(plant: Plant, box: BoxType) -> None:
     plant.box_type = int(box)
     plant.pass_box(DI.PE_SCANNER)
     plant.box_type = 0
+    plant.step(TRACK_MIN_1)   # sorter carries it down to pusher 1
 
 
 def at_pusher(plant: Plant, eye, extend_out: DO, feedback, fb: bool = True) -> bool:
@@ -374,6 +347,7 @@ def pusher1(plant, fb=True):
 
 
 def pusher2(plant, fb=True):
+    plant.step(TRACK_MIN_2)   # from pusher 1 down to pusher 2
     return at_pusher(plant, SortDI.PE_DIVERTER2, DO.DIVERTER2_EXTEND, SortDI.DIVERTER2_EXTENDED, fb)
 
 
@@ -391,41 +365,138 @@ def test_large_box_goes_straight_to_lane2(plant):
     scan_box(plant, BoxType.LARGE)
     assert not pusher1(plant)
     assert not pusher2(plant)
-    assert plant.ir[IR.RECIRC_COUNT] == 0
+    assert plant.out(DO.M_SORTER), "lane 2 had room: no hold"
+
+
+def test_noread_goes_to_problem_solve(plant):
+    plant.run_to_execute()
+    scan_box(plant, BoxType.NONE)
+    assert not pusher1(plant)
+    assert pusher2(plant)
+    assert plant.ir[IR.NOREAD_COUNT] == 1 and plant.ir[IR.EXCEPT_COUNT] == 1
+
+
+def test_untracked_box_goes_to_problem_solve(plant):
+    plant.run_to_execute()
+    assert pusher2(plant)
 
 
 def test_tracking_is_fifo(plant):
     plant.run_to_execute()
     for box in (BoxType.LARGE, BoxType.SMALL, BoxType.LARGE):
         scan_box(plant, box)
-    assert [pusher1(plant) for _ in range(3)] == [False, True, False]
+    result = []
+    for _ in range(3):
+        pushed = pusher1(plant)
+        result.append(pushed)
+        plant.pass_box(DI.PE_LANE1 if pushed else DI.PE_LANE2)   # each box arrives in its lane
+    assert result == [False, True, False]
 
 
-def test_small_box_recirculates_when_lane1_full(plant):
+def test_small_box_overflows_to_lane2_when_lane1_full(plant):
     plant.run_to_execute()
-    plant.set(DI.LANE1_FULL, True)
+    plant.set(DI.PE_LANE1, True)
     scan_box(plant, BoxType.SMALL)
     assert not pusher1(plant), "never push into a full lane"
-    assert pusher2(plant), "small box goes round the loop instead of into lane 2"
-    assert plant.ir[IR.RECIRC_COUNT] == 1
+    assert plant.out(DO.M_SORTER), "lane 2 has room: no hold"
+    assert not pusher2(plant), "passed on to lane 2"
 
 
-def test_large_box_recirculates_when_lane2_full(plant):
+def test_large_box_overflows_to_lane1_when_lane2_full(plant):
     plant.run_to_execute()
-    plant.set(DI.LANE2_FULL, True)
+    plant.set(DI.PE_LANE2, True)
     scan_box(plant, BoxType.LARGE)
-    assert not pusher1(plant)
-    assert pusher2(plant)
+    assert pusher1(plant), "large box pushed into lane 1 instead of waiting"
 
 
-def test_noread_goes_to_lane2(plant):
+def test_box_held_at_pusher1_only_when_both_lanes_full(plant):
     plant.run_to_execute()
-    scan_box(plant, BoxType.NONE)
-    assert not pusher1(plant)
-    assert not pusher2(plant)
-    plant.pass_box(DI.PE_LANE2_ENTRY)  # that box arrives in lane 2
-    assert not pusher2(plant), "untracked box also goes to lane 2"
-    assert plant.ir[IR.NOREAD_COUNT] == 1
+    plant.set(DI.PE_LANE1, True)
+    plant.set(DI.PE_LANE2, True)
+    scan_box(plant, BoxType.SMALL)
+    plant.set(DI.PE_DIVERTER, True)
+    plant.step(1.0)
+    assert not plant.out(DO.DIVERTER_EXTEND)
+    assert not plant.out(DO.M_SORTER) and plant.out(DO.M_INFEED), "sorter holds, infeed accumulates"
+    plant.set(DI.PE_LANE2, False)     # lane 2 frees first: the small box goes there
+    plant.step()
+    assert plant.out(DO.M_SORTER) and not plant.out(DO.DIVERTER_EXTEND)
+
+
+def test_box_committed_to_lane2_waits_at_pusher2(plant):
+    plant.run_to_execute()
+    scan_box(plant, BoxType.LARGE)
+    assert not pusher1(plant)            # lane 2 had room: rolls on
+    plant.set(DI.PE_LANE2, True)       # ...but fills before it gets there
+    plant.set_sort(SortDI.PE_DIVERTER2, True)
+    plant.step(1.0)
+    assert not plant.out(DO.M_SORTER)
+    assert not plant.out(DO.DIVERTER2_EXTEND), "sorted boxes are never sent to problem solve"
+    plant.set(DI.PE_LANE2, False)
+    plant.step()
+    assert plant.out(DO.M_SORTER)
+
+
+def test_only_one_box_in_transit_to_lane2(plant):
+    plant.run_to_execute()
+    plant.set(DI.PE_LANE1, True)       # no overflow possible: both must go to lane 2
+    for _ in range(2):
+        scan_box(plant, BoxType.LARGE)
+    pusher1(plant)
+    pusher2(plant)                       # first goes on
+    plant.set(DI.PE_DIVERTER, True)      # second reaches pusher 1: lane 2 slot taken, lane 1 full
+    plant.step(0.5)
+    assert not plant.out(DO.M_SORTER), "second waits while the first is still on its way"
+    plant.pass_box(DI.PE_LANE2)    # first arrives
+    assert plant.out(DO.M_SORTER), "second released on towards lane 2"
+
+
+def test_long_hold_suspends_induct_and_resumes(plant):
+    plant.run_to_execute()
+    plant.set(DI.PE_LANE1, True)
+    plant.set(DI.PE_LANE2, True)
+    scan_box(plant, BoxType.SMALL)
+    plant.set(DI.PE_DIVERTER, True)
+    plant.step(BLOCKED_TIME + 0.1)
+    assert plant.state == PackML.SUSPENDED
+    assert plant.ir[IR.FIRST_FAULT] == Fault.LINE_BLOCKED
+    assert not plant.out(DO.M_INDUCT), "induct stops"
+    assert plant.out(DO.M_INFEED) and plant.out(DO.M_LANE1) and plant.cell_out(CellDO.R1_ENABLE), "the rest keeps draining"
+    plant.set(DI.PE_LANE1, False)      # robot drained lane 1
+    plant.set(DI.PE_LANE2, False)
+    plant.step()
+    plant.set(DI.DIVERTER_EXTENDED, True)
+    plant.set(DI.PE_DIVERTER, False)
+    plant.step(UNBLOCKED_TIME + 0.1)
+    assert plant.state == PackML.SUSPENDED and plant.out(DO.HORN), "restart warning"
+    plant.step(RESTART_WARN_TIME)
+    assert plant.state == PackML.EXECUTE and plant.out(DO.M_INDUCT)
+
+
+def test_short_hold_does_not_suspend(plant):
+    plant.run_to_execute()
+    plant.set(DI.PE_LANE1, True)
+    plant.set(DI.PE_LANE2, True)
+    scan_box(plant, BoxType.SMALL)
+    plant.set(DI.PE_DIVERTER, True)
+    plant.step(BLOCKED_TIME - 0.5)
+    plant.set(DI.PE_LANE1, False)
+    plant.set(DI.PE_LANE2, False)
+    plant.step()
+    assert plant.state == PackML.EXECUTE
+
+
+def test_abort_overrides_suspend_as_first_fault(plant):
+    plant.run_to_execute()
+    plant.set(DI.PE_LANE1, True)
+    plant.set(DI.PE_LANE2, True)
+    scan_box(plant, BoxType.SMALL)
+    plant.set(DI.PE_DIVERTER, True)
+    plant.step(BLOCKED_TIME + 0.1)
+    plant.set(DI.ESTOP_OK, False)
+    plant.step()
+    assert plant.state == PackML.ABORTED
+    assert plant.ir[IR.FIRST_FAULT] == Fault.ESTOP
 
 
 def test_pusher_without_feedback_faults(plant):
@@ -438,18 +509,39 @@ def test_pusher_without_feedback_faults(plant):
 
 def test_pusher2_without_feedback_faults(plant):
     plant.run_to_execute()
-    plant.set(DI.LANE2_FULL, True)
-    scan_box(plant, BoxType.LARGE)
+    scan_box(plant, BoxType.NONE)
     pusher1(plant)
     pusher2(plant, fb=False)
     assert plant.ir[IR.FIRST_FAULT] == Fault.DIVERTER2_FB
 
 
+def test_sorter_pauses_while_a_pusher_is_out(plant):
+    plant.run_to_execute()
+    scan_box(plant, BoxType.SMALL)
+    plant.set(DI.PE_DIVERTER, True)
+    plant.step()
+    assert plant.out(DO.DIVERTER_EXTEND)
+    assert not plant.out(DO.M_SORTER) and plant.out(DO.M_INFEED)
+    plant.set(DI.DIVERTER_EXTENDED, True)
+    plant.set(DI.PE_DIVERTER, False)
+    plant.step(0.7)
+    assert not plant.out(DO.DIVERTER_EXTEND) and plant.out(DO.M_SORTER)
+
+
+def test_infeed_queue_behind_blocked_scanner_does_not_jam(plant):
+    plant.run_to_execute()
+    for eye in (DI.PE_INFEED, DI.PE_SCANNER, DI.PE_DIVERTER, DI.PE_LANE2):
+        plant.set(eye, True)
+    plant.set_sort(SortDI.PE_DIVERTER2, True)
+    plant.step(JAM_TIME * 2)
+    assert plant.ir[IR.JAM_COUNT] == 0
+
+
 def test_lane_counters(plant):
     plant.run_to_execute()
-    plant.pass_box(DI.PE_LANE1_ENTRY)
-    plant.pass_box(DI.PE_LANE2_ENTRY)
-    plant.pass_box(DI.PE_LANE2_ENTRY)
+    plant.pass_box(DI.PE_LANE1)
+    plant.pass_box(DI.PE_LANE2)
+    plant.pass_box(DI.PE_LANE2)
     assert (plant.ir[IR.LANE1_COUNT], plant.ir[IR.LANE2_COUNT]) == (1, 2)
 
 
@@ -461,76 +553,90 @@ def test_tracking_cleared_on_abort(plant):
     assert plant.ir[IR.TRACKED_COUNT] == 0
 
 
-# ---- merge -----------------------------------------------------------------
+# ---- vacuum pick from the end stop, capacity routing, fleet alarm -----------
 
-def test_merge_waits_for_a_gap_then_releases(plant):
+def test_robot_picks_lead_box_from_end_stop_without_a_gate(plant):
+    """Vacuum gripper lifts the lead box straight up: a box at the end stop is enough."""
     plant.run_to_execute()
-    plant.set_sort(SortDI.PE_MERGE_ZONE, True)
-    plant.set_sort(SortDI.PE_MERGE, True)
-    plant.step(0.5)
-    assert not plant.out(DO.MERGE_RELEASE), "no gap on the infeed"
-    plant.set_sort(SortDI.PE_MERGE_ZONE, False)
+    assert not plant.cell_out(CellDO.R1_PICK_REQ)
+    plant.set(DI.PE_LANE1_PICK, True)
     plant.step()
-    assert plant.out(DO.MERGE_RELEASE)
-    plant.set_sort(SortDI.PE_MERGE_ZONE, True)  # the merging box now occupies the window
-    plant.step(0.2)
-    assert plant.out(DO.MERGE_RELEASE), "release held until the box has left"
-    plant.set_sort(SortDI.PE_MERGE, False)
+    assert plant.cell_out(CellDO.R1_PICK_REQ)
+
+
+def test_one_lane_eye_counts_and_signals_full(plant):
+    plant.run_to_execute()
+    plant.pass_box(DI.PE_LANE1)
+    assert plant.ir[IR.LANE1_COUNT] == 1
+    assert plant.plc.cells[1].queued == 1
+    plant.set(DI.PE_LANE1, True)
+    plant.step(LANE_FULL_TIME + 0.1)
+    assert plant.fault_bit(Fault.LANE1_FULL)
+
+
+def test_lane_queue_drops_when_robot_places(plant):
+    plant.run_to_execute()
+    plant.pass_box(DI.PE_LANE1)
+    plant.set(DI.PE_LANE1_PICK, True)
     plant.step()
-    assert not plant.out(DO.MERGE_RELEASE)
+    robot_cycle(plant, 1)
+    assert plant.plc.cells[1].queued == 0
 
 
-def test_no_merge_while_stopped(plant):
-    plant.set_sort(SortDI.PE_MERGE, True)
-    plant.step(0.5)
-    assert not plant.out(DO.MERGE_RELEASE)
-
-
-# ---- singulation gates -----------------------------------------------------
-
-def test_gate_releases_exactly_one_box(plant):
+def test_lane_queue_self_heals_when_lane_seen_empty(plant):
     plant.run_to_execute()
-    assert plant.cell_out(CellDO.GATE1_RELEASE), "empty pick zone: blade down"
-    plant.set_cell(CellDI.PE_GATE1, True)   # front box rolls over the blade line
-    plant.step(0.2)
-    assert plant.cell_out(CellDO.GATE1_RELEASE)
-    plant.set_cell(CellDI.PE_GATE1, False)  # gap opens behind it
+    plant.pass_box(DI.PE_LANE1)
+    plant.pass_box(DI.PE_LANE1)
+    plant.step(LANE_EMPTY_TIME + 0.1)
+    assert plant.plc.cells[1].queued == 0
+
+
+def test_capacity_routing_avoids_cell_waiting_for_carts(plant):
+    """Cell 1 has no cart it can fill (AMR late or down): a small box goes to lane 2 straight away."""
+    plant.run_to_execute()
+    plant.set_cell(CellDI.CART1A_PRESENT, False)
+    plant.set_cell(CellDI.CART1B_PRESENT, False)
     plant.step()
-    assert not plant.cell_out(CellDO.GATE1_RELEASE), "blade up in the gap"
-    plant.set(DI.PE_LANE1_PICK, True)       # box arrives at the pick position
-    plant.step(1.0)
-    assert not plant.cell_out(CellDO.GATE1_RELEASE), "zone occupied: hold the queue"
-    plant.set(DI.PE_LANE1_PICK, False)      # robot takes it
+    scan_box(plant, BoxType.SMALL)
+    plant.pass_box(DI.PE_DIVERTER)
+    plant.step(0.1)
+    assert not plant.out(DO.DIVERTER_EXTEND), "small box must not be pushed to a cell with no cart"
+    assert plant.ir[IR.TRACKED_COUNT] == 1, "passed on towards lane 2"
+
+
+def test_capacity_routing_balances_queues(plant):
+    """Lane 1 already has more boxes queued than its carts can take: a small box goes to lane 2."""
+    plant.run_to_execute()
+    for _ in range(2 * 6 + 1):
+        plant.pass_box(DI.PE_LANE1, 0.05)
+    scan_box(plant, BoxType.SMALL)
+    plant.pass_box(DI.PE_DIVERTER)
+    plant.step(0.1)
+    assert not plant.out(DO.DIVERTER_EXTEND)
+
+
+def test_fleet_degraded_warns_and_calls_problem_solve(plant):
+    plant.run_to_execute()
+    assert not plant.out(DO.PS_BEACON)
+    plant.sort.add(SortDI.FLEET_DEGRADED)
     plant.step()
-    assert plant.cell_out(CellDO.GATE1_RELEASE), "next box"
+    assert plant.fault_bit(Fault.FLEET_DEGRADED)
+    assert plant.out(DO.PS_BEACON)
+    assert plant.ir[IR.PACKML_STATE] == PackML.EXECUTE, "a warning: the line keeps running"
+    plant.sort.discard(SortDI.FLEET_DEGRADED)
+    plant.step()
+    assert not plant.fault_bit(Fault.FLEET_DEGRADED)
+    assert not plant.out(DO.PS_BEACON)
 
 
-def test_gate_stays_up_while_released_box_in_transit(plant):
-    plant.run_to_execute()
-    plant.pass_box(CellDI.PE_GATE2, 0.2)
-    plant.step(0.5)
-    assert not plant.cell_out(CellDO.GATE2_RELEASE)
+# ---- robot cells and dual cart stations ---------------------------------------
 
-
-def test_gate_frees_zone_if_box_never_arrives(plant):
-    plant.run_to_execute()
-    plant.pass_box(CellDI.PE_GATE1, 0.2)
-    plant.step(PICK_TRANSIT_TIMEOUT + 0.1)
-    assert plant.cell_out(CellDO.GATE1_RELEASE)
-
-
-def test_gate_fail_safe_up_when_stopped(plant):
-    plant.run_to_execute()
-    plant.press(DI.PB_STOP)
-    assert not plant.cell_out(CellDO.GATE1_RELEASE) and not plant.cell_out(CellDO.GATE2_RELEASE)
-
-
-# ---- robot cells -----------------------------------------------------------
-
-def robot_cycle(plant: Plant, cell: int = 1) -> None:
+def robot_cycle(plant: Plant, cell: int = 1) -> bool:
+    """Play the robot side of one handshake. Returns whether the PLC asked to place on station B."""
     off = 0 if cell == 1 else 8
     ready, busy, done = CellDI(0 + off), CellDI(1 + off), CellDI(2 + off)
     assert plant.cell_out(CellDO(1 + off)), "expected a pick request"
+    place_b = plant.cell_out(CellDO(6 + off))
     plant.set_cell(ready, False)
     plant.set_cell(busy, True)
     plant.step(0.5)
@@ -541,6 +647,7 @@ def robot_cycle(plant: Plant, cell: int = 1) -> None:
     plant.set_cell(done, False)
     plant.set_cell(ready, True)
     plant.step()
+    return place_b
 
 
 def test_robots_enabled_only_when_line_can_run(plant):
@@ -549,20 +656,34 @@ def test_robots_enabled_only_when_line_can_run(plant):
     assert plant.cell_out(CellDO.R1_ENABLE) and plant.cell_out(CellDO.R2_ENABLE)
 
 
-def test_pick_handshake_counts_box_onto_cart(plant):
+def test_pick_handshake_counts_box_onto_station_a(plant):
     plant.run_to_execute()
-    assert not plant.cell_out(CellDO.R1_PICK_REQ)
     plant.set(DI.PE_LANE1_PICK, True)
     plant.step()
-    robot_cycle(plant, 1)
-    plant.set(DI.PE_LANE1_PICK, False)
+    assert robot_cycle(plant, 1) is False
+    assert plant.ir[IR.CART1A_COUNT] == 1 and plant.ir[IR.CART1B_COUNT] == 0
+
+
+def test_robot_switches_to_station_b_while_a_is_swapped(plant):
+    plant.run_to_execute()
+    plant.set(DI.PE_LANE2_PICK, True)
     plant.step()
-    assert plant.ir[IR.CART1_COUNT] == 1
-    assert not plant.cell_out(CellDO.R1_PICK_REQ)
+    for _ in range(CART_CAPACITY[2]):
+        assert robot_cycle(plant, 2) is False
+    assert plant.cell_out(CellDO.CART2A_SWAP_REQ)
+    assert robot_cycle(plant, 2) is True, "keeps working on station B"
+    assert plant.ir[IR.CART2B_COUNT] == 1
+    plant.set_cell(CellDI.CART2A_PRESENT, False)   # AMR takes the full cart
+    plant.step()
+    assert plant.ir[IR.CART2A_COUNT] == 0 and plant.ir[IR.CARTS_SHIPPED] == 1
+    assert not plant.cell_out(CellDO.CART2A_SWAP_REQ)
+    plant.set_cell(CellDI.CART2A_PRESENT, True)    # empty cart delivered
+    plant.step()
+    assert robot_cycle(plant, 2) is True, "stays on B until B is full"
 
 
-@pytest.mark.parametrize("missing", [CellDI.R1_READY, CellDI.CART1_PRESENT])
-def test_no_pick_without_ready_robot_or_cart(plant, missing):
+@pytest.mark.parametrize("missing", [CellDI.R1_READY])
+def test_no_pick_without_ready_robot(plant, missing):
     plant.run_to_execute()
     plant.set_cell(missing, False)
     plant.set(DI.PE_LANE1_PICK, True)
@@ -570,27 +691,18 @@ def test_no_pick_without_ready_robot_or_cart(plant, missing):
     assert not plant.cell_out(CellDO.R1_PICK_REQ)
 
 
-def test_full_cart_requests_swap_and_ships(plant):
+def test_no_pick_without_any_cart(plant):
     plant.run_to_execute()
-    plant.set(DI.PE_LANE2_PICK, True)
-    plant.step()
-    for _ in range(CART_CAPACITY[2]):
-        robot_cycle(plant, 2)
-    assert plant.ir[IR.CART2_COUNT] == CART_CAPACITY[2]
-    assert plant.cell_out(CellDO.CART2_SWAP_REQ)
+    plant.set_cell(CellDI.CART1A_PRESENT, False)
+    plant.set_cell(CellDI.CART1B_PRESENT, False)
+    plant.set(DI.PE_LANE1_PICK, True)
     plant.step(0.2)
-    assert not plant.cell_out(CellDO.R2_PICK_REQ), "no picks onto a full cart"
-    plant.set_cell(CellDI.CART2_PRESENT, False)
-    plant.step()
-    assert plant.ir[IR.CART2_COUNT] == 0 and plant.ir[IR.CARTS_SHIPPED] == 1
-    assert not plant.cell_out(CellDO.CART2_SWAP_REQ)
-    plant.set_cell(CellDI.CART2_PRESENT, True)
-    plant.step()
-    assert plant.cell_out(CellDO.R2_PICK_REQ)
+    assert not plant.cell_out(CellDO.R1_PICK_REQ)
 
 
 def test_swap_timeout_is_a_warning_and_clears(plant):
     plant.run_to_execute()
+    plant.set_cell(CellDI.CART1B_PRESENT, False)
     plant.set(DI.PE_LANE1_PICK, True)
     plant.step()
     for _ in range(CART_CAPACITY[1]):
@@ -598,159 +710,149 @@ def test_swap_timeout_is_a_warning_and_clears(plant):
     plant.step(CART_SWAP_TIMEOUT + 0.1)
     assert plant.state == PackML.EXECUTE
     assert plant.fault_bit(Fault.CART1_SWAP_TIMEOUT)
-    plant.set_cell(CellDI.CART1_PRESENT, False)
+    plant.set_cell(CellDI.CART1A_PRESENT, False)
     plant.step(0.5)
-    plant.set_cell(CellDI.CART1_PRESENT, True)
+    plant.set_cell(CellDI.CART1A_PRESENT, True)
     plant.step()
     assert not plant.fault_bit(Fault.CART1_SWAP_TIMEOUT)
 
 
-def test_gate_open_while_running_aborts(plant):
+def cell_reset(plant: Plant, n: int) -> None:
+    """Technician presses the cell reset button at the gate."""
+    bit = CellDI.CELL1_RESET if n == 1 else CellDI.CELL2_RESET
+    plant.set_cell(bit, True)
+    plant.step(0.1)
+    plant.set_cell(bit, False)
+    plant.step()
+
+
+def test_gate_open_while_running_stops_that_cell_only(plant):
     plant.run_to_execute()
     plant.set_cell(CellDI.CELL2_GATE_CLOSED, False)
     plant.step()
-    assert plant.state == PackML.ABORTED
-    assert plant.ir[IR.FIRST_FAULT] == Fault.CELL2_GATE_OPEN
-    assert plant.fault_bit(Fault.CELL2_GATE_OPEN), "bit 17 lives in FAULT_BITS2"
-    plant.press(DI.PB_RESET)
-    assert plant.state == PackML.ABORTED
+    assert plant.state == PackML.EXECUTE, "a cell gate stops its own cell, not the line"
+    assert plant.fault_bit(Fault.CELL2_GATE_OPEN), "bit 19 lives in FAULT_BITS2"
+    assert not plant.cell_out(CellDO.R2_ENABLE)
+    assert not plant.out(DO.M_LANE2), "lane 2 pick zone is inside the fence"
+    assert plant.cell_out(CellDO.R1_ENABLE) and plant.out(DO.M_LANE1)
+    cell_reset(plant, 2)
+    assert plant.fault_bit(Fault.CELL2_GATE_OPEN), "reset refused while the gate is open"
     plant.set_cell(CellDI.CELL2_GATE_CLOSED, True)
-    plant.press(DI.PB_RESET)
-    assert plant.state == PackML.RESETTING
+    plant.step()
+    assert plant.fault_bit(Fault.CELL2_GATE_OPEN), "closing the gate alone does not restart the cell"
+    cell_reset(plant, 2)
+    assert not plant.fault_bit(Fault.CELL2_GATE_OPEN)
+    assert plant.cell_out(CellDO.R2_ENABLE) and plant.out(DO.M_LANE2)
 
 
-def test_start_refused_with_gate_open_but_no_fault(plant):
+def test_line_starts_with_a_cell_gate_open(plant):
     plant.set_cell(CellDI.CELL1_GATE_CLOSED, False)
     plant.step()
     plant.press(DI.PB_START)
-    assert plant.state == PackML.STOPPED
-    assert plant.ir[IR.FAULT_BITS] == 0 and plant.ir[IR.FAULT_BITS2] == 0
+    plant.step(START_WARN_TIME + 0.05)
+    assert plant.state == PackML.EXECUTE
+    assert plant.fault_bit(Fault.CELL1_GATE_OPEN)
+    assert not plant.cell_out(CellDO.R1_ENABLE)
 
 
-def test_robot_fault_aborts_and_reset_pulses_robot(plant):
+def test_main_robot_down_line_keeps_running_on_the_other_cell(plant):
+    """Robot 1 faults: cell 1 stops, small boxes go to lane 2, the line never stops."""
     plant.run_to_execute()
     plant.set_cell(CellDI.R1_FAULT, True)
     plant.step()
-    assert plant.state == PackML.ABORTED
+    assert plant.state == PackML.EXECUTE
     assert plant.ir[IR.FIRST_FAULT] == Fault.ROBOT1_FAULT
     assert not plant.cell_out(CellDO.R1_ENABLE)
-    plant.press(DI.PB_RESET)
-    assert plant.state == PackML.RESETTING
-    assert plant.cell_out(CellDO.R1_RESET)
-    plant.set_cell(CellDI.R1_FAULT, False)
-    plant.step(RESET_TIME)
-    assert plant.state == PackML.STOPPED
-    assert not plant.cell_out(CellDO.R1_RESET)
+    scan_box(plant, BoxType.SMALL)
+    plant.pass_box(DI.PE_DIVERTER)
+    plant.step(0.1)
+    assert not plant.out(DO.DIVERTER_EXTEND), "nothing is pushed to a cell that is down"
+    assert plant.out(DO.M_SORTER), "rolls on to lane 2 without a hold"
+    plant.set(DI.PE_LANE1_PICK, True)
+    plant.step()
+    assert not plant.cell_out(CellDO.R1_PICK_REQ)
 
 
-def test_robot_fault_that_does_not_clear_returns_to_aborted(plant):
+def test_robot_repaired_by_technician_cell_reset_pulses_robot(plant):
+    plant.run_to_execute()
+    plant.set_cell(CellDI.R1_FAULT, True)
+    plant.step()
+    plant.set_cell(CellDI.CELL1_GATE_CLOSED, False)   # technician goes in
+    plant.step(5.0)
+    plant.set_cell(CellDI.CELL1_GATE_CLOSED, True)    # comes out, closes the gate
+    cell_reset(plant, 1)
+    assert plant.cell_out(CellDO.R1_RESET), "cell reset pulses the robot controller reset"
+    plant.set_cell(CellDI.R1_FAULT, False)            # robot controller clears
+    plant.step(0.6)
+    assert not plant.fault_bit(Fault.ROBOT1_FAULT) and not plant.fault_bit(Fault.CELL1_GATE_OPEN)
+    assert plant.cell_out(CellDO.R1_ENABLE) and not plant.cell_out(CellDO.R1_RESET)
+    assert plant.state == PackML.EXECUTE
+
+
+def test_robot_fault_that_does_not_clear_comes_back_after_cell_reset(plant):
     plant.run_to_execute()
     plant.set_cell(CellDI.R2_FAULT, True)
     plant.step()
+    cell_reset(plant, 2)
+    plant.step(0.6)
+    assert plant.fault_bit(Fault.ROBOT2_FAULT)
+    assert plant.state == PackML.EXECUTE
+
+
+def test_all_robots_down_line_suspends_then_resumes(plant):
+    """Both robots fault: no cell can take a box, the box waits at pusher 1 and the induct suspends.
+    Technicians fix both cells; the line resumes by itself."""
+    plant.run_to_execute()
+    plant.set_cell(CellDI.R1_FAULT, True)
+    plant.set_cell(CellDI.R2_FAULT, True)
+    plant.step()
+    assert plant.state == PackML.EXECUTE
+    scan_box(plant, BoxType.LARGE)
+    plant.pass_box(DI.PE_DIVERTER)
+    plant.step(BLOCKED_TIME + 0.1)
+    assert plant.state == PackML.SUSPENDED
+    assert plant.fault_bit(Fault.LINE_BLOCKED)
+    assert not plant.out(DO.M_INDUCT) and plant.out(DO.M_INFEED)
+    plant.set_cell(CellDI.R2_FAULT, False)
+    cell_reset(plant, 2)
+    plant.step(UNBLOCKED_TIME + RESTART_WARN_TIME + 0.2)
+    assert plant.state == PackML.EXECUTE, "one cell back is enough to run"
+    assert plant.fault_bit(Fault.ROBOT1_FAULT)
+    plant.set_cell(CellDI.R1_FAULT, False)
+    cell_reset(plant, 1)
+    plant.step(0.6)
+    assert not plant.fault_bit(Fault.ROBOT1_FAULT)
+
+
+def test_problem_solve_station_signals(plant):
+    plant.run_to_execute()
+    plant.sort.add(SortDI.PS_DEGRADED)
+    plant.step()
+    assert plant.fault_bit(Fault.PS_STATION_DOWN) and plant.out(DO.PS_BEACON)
+    plant.sort.add(SortDI.PS_ALL_DOWN)
+    plant.step()
+    assert plant.fault_bit(Fault.PS_ALL_DOWN)
+    assert plant.state == PackML.EXECUTE
+    plant.sort.clear()
+    plant.step()
+    assert not plant.fault_bit(Fault.PS_STATION_DOWN) and not plant.fault_bit(Fault.PS_ALL_DOWN)
+
+
+
+def test_untracked_box_after_abort_goes_to_problem_solve(plant):
+    """A box that was already past the scanner when an abort cleared tracking must not take the
+    queue entry of the box scanned behind it after the restart."""
+    plant.run_to_execute()
+    plant.set(DI.ESTOP_OK, False)
+    plant.step()
+    plant.set(DI.ESTOP_OK, True)
     plant.press(DI.PB_RESET)
-    assert plant.state == PackML.RESETTING
-    plant.step(RESET_TIME + 0.05)
-    assert plant.state == PackML.ABORTED
-    assert plant.ir[IR.FIRST_FAULT] == Fault.ROBOT2_FAULT
-
-
-def test_recirc_waits_for_room_on_the_loop(plant):
+    plant.step(RESET_TIME + 0.1)
     plant.run_to_execute()
-    plant.set(DI.LANE2_FULL, True)
-    plant.set_sort(SortDI.PE_RECIRC_ENTRY, True)   # loop landing zone occupied
-    scan_box(plant, BoxType.LARGE)
-    pusher1(plant)
-    plant.set_sort(SortDI.PE_DIVERTER2, True)
-    plant.step(JAM_TIME + 1.0)                     # box waits at pusher 2 well past the jam time
-    assert not plant.out(DO.DIVERTER2_EXTEND), "never push onto an occupied loop entry"
-    assert not plant.out(DO.M_SORTER), "sorter holds"
-    assert plant.out(DO.M_INFEED) and plant.out(DO.M_RECIRC), "infeed and loop keep running so the loop can drain"
-    assert plant.state == PackML.EXECUTE, "a deliberate hold is not a jam"
-    plant.set_sort(SortDI.PE_RECIRC_ENTRY, False)  # room on the loop
-    plant.step()
-    assert plant.out(DO.DIVERTER2_EXTEND)
-    assert plant.out(DO.M_INFEED)
-    assert not plant.out(DO.M_SORTER), "sorter pauses while the pusher is out"
-    plant.set_sort(SortDI.DIVERTER2_EXTENDED, True)   # pusher reaches its limit, box leaves the eye
-    plant.set_sort(SortDI.PE_DIVERTER2, False)
-    plant.step(1.0)
-    assert plant.out(DO.M_SORTER), "and runs again once it has retracted"
-    assert plant.ir[IR.RECIRC_COUNT] == 1
-
-
-def test_only_one_box_in_transit_to_lane2(plant):
-    plant.run_to_execute()
-    for _ in range(2):
-        scan_box(plant, BoxType.LARGE)
-    assert not pusher1(plant)
-    assert not pusher2(plant), "first large box goes on to lane 2"
-    assert not pusher1(plant)
-    assert pusher2(plant), "second one recirculates while the first is still on its way"
-    plant.pass_box(DI.PE_LANE2_ENTRY)
-    scan_box(plant, BoxType.LARGE)
-    pusher1(plant)
-    assert not pusher2(plant), "first box arrived: lane 2 open again"
-
-
-def test_held_large_box_released_to_lane2_when_it_opens(plant):
-    """Loop gridlock breaker: a box held for a full loop goes to lane 2 as soon as lane 2 has room."""
-    plant.run_to_execute()
-    plant.set(DI.LANE2_FULL, True)
-    plant.set_sort(SortDI.PE_RECIRC_ENTRY, True)
-    scan_box(plant, BoxType.LARGE)
-    pusher1(plant)
-    plant.set_sort(SortDI.PE_DIVERTER2, True)
-    plant.step(1.0)
-    assert not plant.out(DO.M_SORTER)
-    plant.set(DI.LANE2_FULL, False)  # robots drained lane 2
-    plant.step()
-    assert plant.out(DO.M_SORTER), "released straight on to lane 2"
-    assert not plant.out(DO.DIVERTER2_EXTEND)
-
-
-def test_no_jam_while_a_pusher_holds_the_flow(plant):
-    plant.run_to_execute()
-    scan_box(plant, BoxType.SMALL)
-    plant.set(DI.PE_DIVERTER, True)
-    plant.step()
-    assert plant.out(DO.DIVERTER_EXTEND)
-    plant.set(DI.DIVERTER_EXTENDED, True)
-    plant.set(DI.PE_SCANNER, True)        # box behind waits at the scanner while the plate is out
-    plant.step(0.5)
-    plant.set(DI.PE_DIVERTER, False)
-    plant.step(JAM_TIME - 0.6)            # total blocked time > JAM_TIME, but 0.6 s of it the pusher was out
-    assert plant.state == PackML.EXECUTE
-
-
-def test_sorter_pauses_while_a_pusher_is_out(plant):
-    plant.run_to_execute()
-    scan_box(plant, BoxType.SMALL)
-    plant.set(DI.PE_DIVERTER, True)
-    plant.step()
-    assert plant.out(DO.DIVERTER_EXTEND)
-    assert not plant.out(DO.M_SORTER) and plant.out(DO.M_INFEED)
-    plant.set(DI.DIVERTER_EXTENDED, True)
-    plant.step(0.7)
-    assert not plant.out(DO.DIVERTER_EXTEND) and plant.out(DO.M_SORTER)
-
-
-def test_queued_box_is_not_a_jam(plant):
-    """Infeed eye blocked for a long time, but the scanner eye ahead is blocked too: a queue, not a jam."""
-    plant.run_to_execute()
-    plant.set(DI.PE_INFEED, True)
-    plant.set(DI.PE_SCANNER, True)
-    plant.step(JAM_TIME * 2)
-    # the scanner box itself has open path ahead, so it would jam; clear it, keep the infeed queue
-    assert plant.ir[IR.FIRST_FAULT] in (0, Fault.JAM_SCANNER)
-
-
-def test_infeed_queue_behind_blocked_scanner_does_not_trip_200(plant):
-    plant.run_to_execute()
-    plant.set(DI.PE_INFEED, True)
-    plant.set(DI.PE_SCANNER, True)
-    plant.set(DI.PE_DIVERTER, True)
-    plant.set_sort(SortDI.PE_DIVERTER2, True)
-    plant.set(DI.PE_LANE2_ENTRY, True)   # whole path backed up
-    plant.step(JAM_TIME * 2)
-    assert plant.state == PackML.EXECUTE
-    assert plant.ir[IR.JAM_COUNT] == 0
+    plant.box_type = int(BoxType.SMALL)
+    plant.pass_box(DI.PE_SCANNER)          # the box behind is scanned...
+    plant.box_type = 0
+    assert not pusher1(plant), "...so the untracked box arriving first is not pushed to lane 1"
+    assert plant.ir[IR.NOREAD_COUNT] == 1
+    plant.step(TRACK_MIN_1)
+    assert pusher1(plant), "the scanned box keeps its own entry"

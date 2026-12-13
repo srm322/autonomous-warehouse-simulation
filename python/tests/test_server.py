@@ -10,8 +10,8 @@ from mock_plc.io_map import DI, HR, HR_COUNT, IR, IR_COUNT, START_WARN_TIME, UNI
 from mock_plc.server import MockPlc
 
 HEALTHY_CELLS = sum(1 << int(b) for b in (
-    CellDI.R1_READY, CellDI.CELL1_GATE_CLOSED, CellDI.CART1_PRESENT,
-    CellDI.R2_READY, CellDI.CELL2_GATE_CLOSED, CellDI.CART2_PRESENT))
+    CellDI.R1_READY, CellDI.CELL1_GATE_CLOSED, CellDI.CART1A_PRESENT, CellDI.CART1B_PRESENT,
+    CellDI.R2_READY, CellDI.CELL2_GATE_CLOSED, CellDI.CART2A_PRESENT, CellDI.CART2B_PRESENT))
 
 
 def free_port() -> int:

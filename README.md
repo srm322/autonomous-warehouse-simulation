@@ -2,12 +2,22 @@
 
 Work in progress. A 3D warehouse sort line (Godot 4) driven over Modbus TCP by
 a PLC program (Codesys), with a Python mock PLC for development and a
-fault/downtime logger (planned). Boxes ride in from the yard, get scanned and
-sorted by size into two lanes. Boxes whose lane is full go round a
-recirculation loop and merge back onto the infeed for another pass. Each lane
-ends in a singulation gate and a robotic palletizing cell. Full carts go to
-the docks, where dock robots haul them into the trailers; supply robots keep
-each cell's empty-cart lane stocked from the yard.
+fault/downtime logger (planned). Boxes come in from the upstream warehouse (not modelled yet), get scanned and
+sorted into two lanes by the PLC, which sends each box to the cell with the
+most cart capacity left; no-reads go to an automated problem-solve station that
+re-labels them back onto the infeed or rejects them to the warehouse. Each lane
+ends in a robotic palletizing cell (vacuum gripper) with two cart stations, so
+the robot keeps building on one cart while an AMR swaps the other. AMRs work a
+job queue over a route network and rotate through shared chargers on battery
+level; full carts go to the docks, where dock robots haul them into the
+trailers and bring the same carts back empty. The busy stretch to the chargers
+has two one-way lanes with crossovers, so units can get around one that stops
+dead.
+
+Flow is matched to what the cells can palletize: the induct runs at about 24
+boxes a minute, and the PLC holds a box at its divert point when its lane is
+full. If that lasts, it stops the induct (PackML Suspended) until the line
+drains, rather than recirculating boxes.
 
 ![Overview](docs/img/overview.png)
 ![Robot cell](docs/img/robot_cell.png)
@@ -18,7 +28,7 @@ each cell's empty-cart lane stocked from the yard.
 |---|---|
 | M0 Repo skeleton, I/O map, fault codes | Done |
 | M1 Mock PLC + tests | Done |
-| M2 Godot plant against the mock | Done (robot cells, singulation, recirculation, cart logistics added) |
+| M2 Godot plant against the mock | Done (robot cells, capacity routing, flow control, dual cart stations, AMR job queue and failover, problem-solve return line) |
 | M3 Codesys program | Not started |
 | M4 Logger | Not started |
 | M5 Codesys HMI | Not started |
@@ -32,24 +42,35 @@ each cell's empty-cart lane stocked from the yard.
   same control logic the Codesys program will implement:
   - PackML-style states: Stopped, Starting, Execute, Suspended, Aborted, Resetting.
     Suspended stops only the inbound feed and resumes by itself.
-  - Two-pusher sorting with FIFO tracking. It never pushes into a full lane or
-    onto an occupied loop entry, and merges recirculated boxes in a checked gap.
-  - Singulation gates that release one box at a time into each pick zone.
-  - The robot pick/place handshake, cart counts and cart swap requests.
+  - Two-pusher sorting with FIFO tracking and flow control: a box waits at its
+    divert point until its destination has room, and a long wait suspends the
+    induct. No-reads go to an exception lane for problem solve.
+  - Capacity routing: each box goes to the lane whose cell has the most cart
+    places left after the boxes already queued for it, so a cell waiting on an
+    AMR stops getting boxes straight away.
+  - Accumulation-aware jam detection.
+  - An AMR-fleet-degraded warning and a beacon at the problem-solve station.
+  - The robot pick/place handshake, two cart stations per cell, cart counts and
+    swap requests.
   - Abort, suspend and warning fault classes with first-out reporting.
 - `python/tests`: unit tests for the logic, end-to-end Modbus tests, and a test
   that fails if the code, `docs/io_map.md` and the Godot copy of the map disagree
 - `godot/`: Godot 4.7 plant, built entirely in code with procedural materials
   (no imported assets):
-  - A warehouse building with racking and a dark yard outside.
+  - The delivery sort building with racking; the upstream warehouse and the trucks are outside, in the dark.
   - An induct conveyor feeding through a strip curtain, then the infeed, a
     scanner tunnel, and a sorter with two pushers.
-  - A recirculation loop with 90-degree transfers and a merge.
-  - Two accumulation lanes, each ending in a pop-up singulation blade and a
-    faster roller pick zone.
-  - Two fenced robot palletizing cells with safety gates and light curtains.
-  - Cell AMRs, empty-cart lanes stocked by supply robots, and dock robots that
-    load full carts into the trailers at the two outbound docks.
+  - An exception lane from pusher 2 to an automated problem-solve station
+    (vision re-scan, print-and-apply labeler, remote operator), with a return
+    line to the infeed and an outbound conveyor to the warehouse.
+  - Two zoned roller accumulation lanes, each ending in a pick zone against an
+    end stop; the robot's vacuum pad lifts the lead box straight up.
+  - Two fenced robot palletizing cells with two cart stations each, safety
+    gates and light curtains.
+  - An AMR fleet of four units sharing four chargers: one per cell working a
+    job queue over a route network, handing over to a charged unit on low
+    battery or a fault, with node reservation and a two-lane charger aisle; and
+    dock robots that take full carts into the trailers and bring them back empty.
   - `scripts/plant.gd`: conveyors, boxes, sensors, the Modbus exchange, HUD
   - `scripts/robot_arm.gd`: arm model (inverse kinematics) and a simulated
     robot controller that follows the PLC handshake
@@ -74,11 +95,22 @@ uv run pytest -q                            # tests
 
 The plant autotest also checks every pair of boxes every physics frame (belts,
 robot grippers, cart stacks) with an oriented-box overlap test and fails if any
-two interpenetrate, and counts any frame with more than one box in a pick
-zone. For a stress run, `-- --soak=360` runs the line, takes the AMR fleet down
-for the second quarter so the lanes and loop back up and the line suspends,
-brings it back, and fails on any overlap or if the line is not back in Execute
-at the end. For long
+two interpenetrate, and that no two AMRs touch. For a stress run,
+`-- --soak=360` runs the line with battery rotations, has the cell 1 AMR report
+a fault at 25 %, stops a unit dead in the charger lanes from 48 %, and has the
+cell 2 AMR report a fault at 55 % of the run. It fails unless charged units took
+over, carts kept shipping, the line is in Execute at the end, and nothing
+collided. Failure scenarios, each printing `SCENARIO <name> PASS/FAIL`
+(`-- --scenario=<name>`, headless or windowed):
+
+| Scenario | What fails | What must happen |
+|---|---|---|
+| `arm1` | Main robot arm (cell 1) | Line keeps running on cell 2; a technician walks in, repairs it with a countdown overhead, resets the cell; cell 1 works again |
+| `arms` | Both robot arms | Line suspends (nowhere to send boxes); two technicians; line resumes and both cells work |
+| `ps1` | Problem-solve station 1 | The other stations take its no-reads; technician repairs it; it takes boxes again |
+| `psall` | All three problem-solve stations | No-reads wait at the separator; three technicians; the queue drains |
+
+For long
 observed runs, `-- --autostart --check-collisions --status-every=10
 --snapshot-every=60 --snapshot-dir=<dir>` logs a status line (state,
 throughput, frame rate, memory, node count) and saves screenshots.
@@ -112,7 +144,11 @@ exported for the web later.
 | F | Random faults on/off (overloads, vacuum loss) |
 | V | Robot vacuum loss: the next carried box drops, robot faults (600/601) |
 | G / B | Open/close the cell 1 / cell 2 safety gate (620/621 if the line is running) |
-| A | Pause/resume the AMR fleet: carts stop swapping, lanes fill, boxes recirculate, the loop fills and the line suspends |
+| A | Pause/resume the whole AMR fleet (network outage): carts stop swapping, lanes fill, boxes wait at the pushers and the line suspends |
+| M / L | The cell 1 / cell 2 AMR reports a fault: it finishes its job, goes to a charger out of service, and a charged unit takes over (warning 700) |
+| U | An AMR driving in the charger lanes stops dead; the others route around it until it is reset |
+| 1 / 2 | Robot arm 1 / 2 breaks down: that cell stops, the line carries on, a technician is called out |
+| 7 / 8 / 9 | Problem-solve station 1 / 2 / 3 goes down: the others take its boxes, a technician is called out |
 | F1-F5 | Camera: overview, sorter, cell 1, cell 2, docks |
 
 Layout note: `godot/` is a bind mount of `C:\Users\<you>\AmazonWareHouse\godot`

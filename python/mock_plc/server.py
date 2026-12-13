@@ -66,9 +66,9 @@ class MockPlc:
             await self.scan_once()
             c = self.controller
             if log.isEnabledFor(logging.DEBUG):
-                dbg = (c.pusher1.extending, c.pusher2.extending, c._pending_recirc, c._lane2_transit, c._merging)
+                dbg = (c.pusher1.extending, c.pusher2.extending, c.hold, c._lane2_transit)
                 if dbg != last_dbg:
-                    log.debug("pusher1=%s pusher2=%s pending_recirc=%s lane2_transit=%s merging=%s", *dbg)
+                    log.debug("pusher1=%s pusher2=%s hold=%s lane2_transit=%s", *dbg)
                     last_dbg = dbg
             if c.state != last_state or c.first_fault != last_fault:
                 log.info("state=%s first_fault=%s faults=%s", c.state.name, c.first_fault,
