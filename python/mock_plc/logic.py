@@ -30,6 +30,7 @@ from .io_map import (
     JAM_FAULTS,
     JAM_TIME,
     LANE_FULL_TIME,
+    LANE2_TRANSIT_TIMEOUT,
     PICK_TRANSIT_TIMEOUT,
     RECIRC_CLEAR_TIME,
     RECIRC_FULL_TIME,
@@ -195,6 +196,10 @@ class LineController:
         self._lane1_edge = RisingEdge()
         self._lane2_edge = RisingEdge()
         self._merging = False
+        self._pending_recirc = False   # a box at pusher 2 must recirculate but the loop entry is occupied
+        self._pending_box = BoxType.NONE
+        self._lane2_transit = 0        # boxes sent on to lane 2 that have not reached its entry eye yet
+        self._lane2_transit_since = 0.0
         self._outputs = 0
         self.cells = {1: Cell(1), 2: Cell(2)}
 
@@ -346,6 +351,10 @@ class LineController:
         stop = get_bit(di, DI.PB_STOP)
 
         sort_running = self.state in (PackML.EXECUTE, PackML.SUSPENDED)
+        # sorter and infeed actually moving (they pause while a box waits for room on the loop)
+        sorter_moving = sort_running and not self._pending_recirc
+        # the infeed keeps running during a sorter hold (boxes accumulate at its end) so the loop
+        # can keep merging off and the hold always clears
 
         # ---- abort-class faults
         for fault in self._abort_conditions(di, now):
@@ -364,8 +373,18 @@ class LineController:
             Fault.JAM_DIVERTER: get_bit(di, DI.PE_DIVERTER),
             Fault.JAM_DIVERTER2: get_bit(sdi, SortDI.PE_DIVERTER2),
         }
+        # a pusher plate across the sorter stops the flow on purpose: not a jam
+        sorter_flowing = sorter_moving and not self.pusher1.extending and not self.pusher2.extending
+        # accumulation-aware: a jam timer only runs while the path ahead of its eye is open
+        # (next eye downstream clear). A box waiting behind a queue is not jammed.
+        path_open = {
+            Fault.JAM_INFEED: sorter_moving and not jam_inputs[Fault.JAM_SCANNER],
+            Fault.JAM_SCANNER: sorter_flowing and not jam_inputs[Fault.JAM_DIVERTER],
+            Fault.JAM_DIVERTER: sorter_flowing and not jam_inputs[Fault.JAM_DIVERTER2],
+            Fault.JAM_DIVERTER2: sorter_flowing and not get_bit(di, DI.PE_LANE2_ENTRY),
+        }
         for fault, blocked in jam_inputs.items():
-            if self._jam[fault](blocked and sort_running, now):
+            if self._jam[fault](blocked and path_open[fault], now):
                 self._latch(fault)
 
         for pusher, fb in ((self.pusher1, get_bit(di, DI.DIVERTER_EXTENDED)),
@@ -398,6 +417,8 @@ class LineController:
             self.pusher2.until = None
             self.fifo.clear()
             self.fifo2.clear()
+            self._pending_recirc = False
+            self._lane2_transit = 0
         elif self.state == PackML.STOPPED:
             if start and not stop and self._gates_closed(cdi):
                 self._goto(PackML.STARTING, now)
@@ -440,6 +461,7 @@ class LineController:
                 else:
                     self.fifo.clear()
                     self.fifo2.clear()
+                    self._pending_recirc = False
                     self._goto(PackML.STOPPED, now)
 
         running = self.state == PackML.EXECUTE
@@ -460,14 +482,33 @@ class LineController:
                 self.fifo2.append(box)  # decided at diverter 2: lane 2 or recirculation
         if self._diverter2_edge(get_bit(sdi, SortDI.PE_DIVERTER2)) and sort_running:
             box = self.fifo2.popleft() if self.fifo2 else BoxType.NONE
-            # small boxes only get here when lane 1 was full; anything else recirculates if lane 2 is full
-            if box == BoxType.SMALL or lane2_blocked:
-                self.pusher2.fire(now)
-                self.counters.recirc += 1
+            # small boxes only get here when lane 1 was full. Anything else goes on to lane 2 only if
+            # its landing zone is free and no box already sent there is still on its way.
+            if box == BoxType.SMALL or lane2_blocked or self._lane2_transit > 0:
+                self._pending_recirc = True
+                self._pending_box = box
+            else:
+                self._lane2_transit += 1
+                self._lane2_transit_since = now
+        # never push onto an occupied loop entry: hold the sorter until the landing zone is free.
+        # A held box that may use lane 2 is let through as soon as lane 2 opens (breaks loop gridlock).
+        if (self._pending_recirc and sort_running and self._pending_box != BoxType.SMALL
+                and not lane2_blocked and self._lane2_transit == 0 and get_bit(sdi, SortDI.PE_RECIRC_ENTRY)):
+            self._pending_recirc = False
+            self._lane2_transit = 1
+            self._lane2_transit_since = now
+        if self._pending_recirc and sort_running and not get_bit(sdi, SortDI.PE_RECIRC_ENTRY):
+            self.pusher2.fire(now)
+            self.counters.recirc += 1
+            self._pending_recirc = False
         if self._lane1_edge(get_bit(di, DI.PE_LANE1_ENTRY)):
             self.counters.lane1 += 1
         if self._lane2_edge(get_bit(di, DI.PE_LANE2_ENTRY)):
             self.counters.lane2 += 1
+            self._lane2_transit = max(0, self._lane2_transit - 1)
+            self._lane2_transit_since = now
+        if self._lane2_transit and sorter_moving and now - self._lane2_transit_since > LANE2_TRANSIT_TIMEOUT:
+            self._lane2_transit = 0  # box removed by hand on the way: stop waiting for it
 
         # ---- Merge: recirculated box joins the infeed in a gap
         if self._merging and not get_bit(sdi, SortDI.PE_MERGE):
@@ -483,11 +524,17 @@ class LineController:
 
         # ---- Outputs -------------------------------------------------
         restart_warning = self.state == PackML.SUSPENDED and self._unsuspend_since is not None
+        # the sorter also pauses while a pusher is out, so boxes behind it never close up nose to tail
+        # (touching boxes would read as one at the photo-eyes and break tracking)
+        sorter_moving = (sort_running and not self._pending_recirc
+                         and not self.pusher1.extending and not self.pusher2.extending)
+        # the infeed keeps running during a sorter hold (boxes accumulate at its end) so the loop
+        # can keep merging off and the hold always clears
         self._outputs = pack_bits(
             {
                 DO.M_INDUCT: running,
                 DO.M_INFEED: sort_running,
-                DO.M_SORTER: sort_running,
+                DO.M_SORTER: sorter_moving,
                 DO.M_RECIRC: sort_running,
                 DO.M_LANE1: sort_running,
                 DO.M_LANE2: sort_running,

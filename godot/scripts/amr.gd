@@ -78,7 +78,7 @@ func call_fn(fn: Callable, note := "") -> void:
 ## Take a cart already raised (used out of sight in the yard, where carts are loaded onto supply robots).
 func attach(cart: Node3D) -> void:
 	cargo = cart
-	_cargo_yaw = rotation.y
+	_cargo_yaw = 0.0  # carts always keep the same heading; robots stack by the cart's axes
 	if cart.get_parent() != self:
 		if cart.get_parent() != null:
 			cart.reparent(self, false)

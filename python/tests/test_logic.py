@@ -423,6 +423,7 @@ def test_noread_goes_to_lane2(plant):
     scan_box(plant, BoxType.NONE)
     assert not pusher1(plant)
     assert not pusher2(plant)
+    plant.pass_box(DI.PE_LANE2_ENTRY)  # that box arrives in lane 2
     assert not pusher2(plant), "untracked box also goes to lane 2"
     assert plant.ir[IR.NOREAD_COUNT] == 1
 
@@ -651,3 +652,105 @@ def test_robot_fault_that_does_not_clear_returns_to_aborted(plant):
     plant.step(RESET_TIME + 0.05)
     assert plant.state == PackML.ABORTED
     assert plant.ir[IR.FIRST_FAULT] == Fault.ROBOT2_FAULT
+
+
+def test_recirc_waits_for_room_on_the_loop(plant):
+    plant.run_to_execute()
+    plant.set(DI.LANE2_FULL, True)
+    plant.set_sort(SortDI.PE_RECIRC_ENTRY, True)   # loop landing zone occupied
+    scan_box(plant, BoxType.LARGE)
+    pusher1(plant)
+    plant.set_sort(SortDI.PE_DIVERTER2, True)
+    plant.step(JAM_TIME + 1.0)                     # box waits at pusher 2 well past the jam time
+    assert not plant.out(DO.DIVERTER2_EXTEND), "never push onto an occupied loop entry"
+    assert not plant.out(DO.M_SORTER), "sorter holds"
+    assert plant.out(DO.M_INFEED) and plant.out(DO.M_RECIRC), "infeed and loop keep running so the loop can drain"
+    assert plant.state == PackML.EXECUTE, "a deliberate hold is not a jam"
+    plant.set_sort(SortDI.PE_RECIRC_ENTRY, False)  # room on the loop
+    plant.step()
+    assert plant.out(DO.DIVERTER2_EXTEND)
+    assert plant.out(DO.M_INFEED)
+    assert not plant.out(DO.M_SORTER), "sorter pauses while the pusher is out"
+    plant.set_sort(SortDI.DIVERTER2_EXTENDED, True)   # pusher reaches its limit, box leaves the eye
+    plant.set_sort(SortDI.PE_DIVERTER2, False)
+    plant.step(1.0)
+    assert plant.out(DO.M_SORTER), "and runs again once it has retracted"
+    assert plant.ir[IR.RECIRC_COUNT] == 1
+
+
+def test_only_one_box_in_transit_to_lane2(plant):
+    plant.run_to_execute()
+    for _ in range(2):
+        scan_box(plant, BoxType.LARGE)
+    assert not pusher1(plant)
+    assert not pusher2(plant), "first large box goes on to lane 2"
+    assert not pusher1(plant)
+    assert pusher2(plant), "second one recirculates while the first is still on its way"
+    plant.pass_box(DI.PE_LANE2_ENTRY)
+    scan_box(plant, BoxType.LARGE)
+    pusher1(plant)
+    assert not pusher2(plant), "first box arrived: lane 2 open again"
+
+
+def test_held_large_box_released_to_lane2_when_it_opens(plant):
+    """Loop gridlock breaker: a box held for a full loop goes to lane 2 as soon as lane 2 has room."""
+    plant.run_to_execute()
+    plant.set(DI.LANE2_FULL, True)
+    plant.set_sort(SortDI.PE_RECIRC_ENTRY, True)
+    scan_box(plant, BoxType.LARGE)
+    pusher1(plant)
+    plant.set_sort(SortDI.PE_DIVERTER2, True)
+    plant.step(1.0)
+    assert not plant.out(DO.M_SORTER)
+    plant.set(DI.LANE2_FULL, False)  # robots drained lane 2
+    plant.step()
+    assert plant.out(DO.M_SORTER), "released straight on to lane 2"
+    assert not plant.out(DO.DIVERTER2_EXTEND)
+
+
+def test_no_jam_while_a_pusher_holds_the_flow(plant):
+    plant.run_to_execute()
+    scan_box(plant, BoxType.SMALL)
+    plant.set(DI.PE_DIVERTER, True)
+    plant.step()
+    assert plant.out(DO.DIVERTER_EXTEND)
+    plant.set(DI.DIVERTER_EXTENDED, True)
+    plant.set(DI.PE_SCANNER, True)        # box behind waits at the scanner while the plate is out
+    plant.step(0.5)
+    plant.set(DI.PE_DIVERTER, False)
+    plant.step(JAM_TIME - 0.6)            # total blocked time > JAM_TIME, but 0.6 s of it the pusher was out
+    assert plant.state == PackML.EXECUTE
+
+
+def test_sorter_pauses_while_a_pusher_is_out(plant):
+    plant.run_to_execute()
+    scan_box(plant, BoxType.SMALL)
+    plant.set(DI.PE_DIVERTER, True)
+    plant.step()
+    assert plant.out(DO.DIVERTER_EXTEND)
+    assert not plant.out(DO.M_SORTER) and plant.out(DO.M_INFEED)
+    plant.set(DI.DIVERTER_EXTENDED, True)
+    plant.step(0.7)
+    assert not plant.out(DO.DIVERTER_EXTEND) and plant.out(DO.M_SORTER)
+
+
+def test_queued_box_is_not_a_jam(plant):
+    """Infeed eye blocked for a long time, but the scanner eye ahead is blocked too: a queue, not a jam."""
+    plant.run_to_execute()
+    plant.set(DI.PE_INFEED, True)
+    plant.set(DI.PE_SCANNER, True)
+    plant.step(JAM_TIME * 2)
+    # the scanner box itself has open path ahead, so it would jam; clear it, keep the infeed queue
+    assert plant.ir[IR.FIRST_FAULT] in (0, Fault.JAM_SCANNER)
+
+
+def test_infeed_queue_behind_blocked_scanner_does_not_trip_200(plant):
+    plant.run_to_execute()
+    plant.set(DI.PE_INFEED, True)
+    plant.set(DI.PE_SCANNER, True)
+    plant.set(DI.PE_DIVERTER, True)
+    plant.set_sort(SortDI.PE_DIVERTER2, True)
+    plant.set(DI.PE_LANE2_ENTRY, True)   # whole path backed up
+    plant.step(JAM_TIME * 2)
+    assert plant.state == PackML.EXECUTE
+    assert plant.ir[IR.JAM_COUNT] == 0

@@ -13,6 +13,11 @@ block reset. Robot faults are reset by the robot itself: the PLC pulses
 `Rn_RESET` during Resetting, and if the robot still reports a fault when
 Resetting ends (box still lying in the cell), the line goes back to Aborted.
 
+Jam detection is accumulation-aware: a photo-eye's 3 s jam timer only runs
+while its belt is moving and the next photo-eye downstream is clear. A box
+waiting in a queue behind another box is not a jam; a box that stays put with
+open belt in front of it is.
+
 Interlocks that are not faults: Start is refused while either cell gate is
 open, and a robot gets no pick request while its gate is open, its cart is
 missing or full.
@@ -21,10 +26,10 @@ missing or full.
 |---|---|---|---|---|---|
 | 100 | 0 | ESTOP | Abort | `ESTOP_OK` = 0 in any state | Release the e-stop, press Reset |
 | 110 | 1 | COMMS_LOSS | Abort | `PLANT_HEARTBEAT` unchanged for 1.0 s | Restore the plant connection, press Reset |
-| 200 | 2 | JAM_INFEED | Abort | `PE_INFEED` blocked 3.0 s while the sorter runs | Remove the stuck box, press Reset |
-| 201 | 3 | JAM_SCANNER | Abort | `PE_SCANNER` blocked 3.0 s while the sorter runs | Remove the stuck box, press Reset |
-| 202 | 4 | JAM_DIVERTER | Abort | `PE_DIVERTER` blocked 3.0 s while the sorter runs | Remove the stuck box, press Reset |
-| 203 | 5 | JAM_DIVERTER2 | Abort | `PE_DIVERTER2` blocked 3.0 s while the sorter runs | Remove the stuck box, press Reset |
+| 200 | 2 | JAM_INFEED | Abort | `PE_INFEED` blocked 3.0 s while the sorter runs, no pusher is extended and `PE_SCANNER` ahead is clear | Remove the stuck box, press Reset |
+| 201 | 3 | JAM_SCANNER | Abort | `PE_SCANNER` blocked 3.0 s while the sorter runs, no pusher is extended and `PE_DIVERTER` ahead is clear | Remove the stuck box, press Reset |
+| 202 | 4 | JAM_DIVERTER | Abort | `PE_DIVERTER` blocked 3.0 s while the sorter runs, no pusher is extended and `PE_DIVERTER2` ahead is clear | Remove the stuck box, press Reset |
+| 203 | 5 | JAM_DIVERTER2 | Abort | `PE_DIVERTER2` blocked 3.0 s while the sorter runs, no pusher is extended and `PE_LANE2_ENTRY` ahead is clear | Remove the stuck box, press Reset |
 | 300 | 6 | LANE1_FULL | Warning | `LANE1_FULL` blocked 2.0 s | None needed: small boxes recirculate until lane 1 drains |
 | 301 | 7 | LANE2_FULL | Warning | `LANE2_FULL` blocked 2.0 s | None needed: boxes recirculate until lane 2 drains |
 | 302 | 8 | RECIRC_FULL | Suspend | `PE_RECIRC_FULL` blocked 2.0 s | None needed: inbound stops until the loop drains; check robots and carts if it repeats |

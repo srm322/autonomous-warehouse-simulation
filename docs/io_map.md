@@ -105,7 +105,7 @@ Bits 0-6 are cell 1 (lane 1), bits 8-14 the same signals for cell 2 (lane 2).
 | HR6.2 | PE_RECIRC_FULL | BOOL | Plant → PLC | Recirculation loop backed up to its full photo-eye |
 | HR6.3 | PE_MERGE | BOOL | Plant → PLC | Box waiting at the end of the recirculation loop, beside the infeed |
 | HR6.4 | PE_MERGE_ZONE | BOOL | Plant → PLC | Infeed merge window occupied (no gap to merge into) |
-| HR6.5 | PE_RECIRC_ENTRY | BOOL | Plant → PLC | Recirculation entry photo-eye (diagnostics only) |
+| HR6.5 | PE_RECIRC_ENTRY | BOOL | Plant → PLC | Recirculation landing zone occupied: pusher 2 must wait |
 
 ## PLC → plant: input registers (client reads with FC4 every tick)
 
@@ -179,13 +179,28 @@ PackML state numbers (ISA-TR88.00.02). Only these six are used.
 ## Sorting rules
 
 - The scanner pushes `BOX_TYPE` onto queue 1 on the rising edge of `PE_SCANNER`.
+  Tracking depends on every box giving its own photo-eye edge, so the plant
+  meters boxes onto the sorter with at least a 0.45 m gap, and the sorter runs
+  faster (1.8 m/s) than the infeed (1.2 m/s).
 - Pusher 1, on the rising edge of `PE_DIVERTER`, pops queue 1. A small box is
   pushed into lane 1 (0.6 s pulse) unless `LANE1_FULL` is blocked. Every other
   box (large, no-read, or small with lane 1 full) is passed to queue 2.
   Type 0 or an empty queue counts as a no-read.
 - Pusher 2, on the rising edge of `PE_DIVERTER2`, pops queue 2. A small box
   (lane 1 was full) or any box while `LANE2_FULL` is blocked is pushed onto the
-  recirculation loop; everything else continues into lane 2.
+  recirculation loop. A box only continues into lane 2 if `LANE2_FULL` is clear
+  and no box already sent there is still in transit (the PLC counts boxes passed
+  on at pusher 2 against `PE_LANE2_ENTRY` edges); otherwise it recirculates, so
+  nothing ever queues at the sorter discharge. A box is never
+  pushed onto an occupied loop entry: while `PE_RECIRC_ENTRY` is blocked the
+  PLC stops the sorter (the box waits in front of pusher 2) and fires as soon
+  as the landing zone is free. The infeed keeps running during the hold so the
+  loop can keep merging off and the hold always clears; if the held box is
+  large or a no-read and lane 2 opens first, it is released to lane 2 instead. Jam timers only run while those
+  belts are actually commanded to move.
+- The sorter pauses for the 0.6 s a pusher is out (the infeed keeps running and
+  accumulates), so boxes behind a pusher never close up nose to tail: touching
+  boxes would read as one at the photo-eyes and break tracking.
 - Both pushers must reach their extended limit within 0.5 s of the command,
   or fault 500 / 501 is raised.
 - Lane counts increment on the rising edge of `PE_LANE1_ENTRY` / `PE_LANE2_ENTRY`.
@@ -268,6 +283,7 @@ Cart swap (per cell):
 | DIVERTER_FB_TIME | 0.5 s | Max time from extend command to extended feedback |
 | COMMS_TIMEOUT | 1.0 s | Plant heartbeat unchanged → fault 110 |
 | PICK_TRANSIT_TIMEOUT | 3.0 s | Released box must reach the pick position |
+| LANE2_TRANSIT_TIMEOUT | 5.0 s | Box passed on at pusher 2 must reach the lane 2 entry eye |
 | CART1_CAPACITY / CART2_CAPACITY | 8 / 6 boxes | Boxes per cart before a swap |
 | CART_SWAP_TIMEOUT | 60 s | Swap request to empty cart present → warning 610/611 |
 | ROBOT_DONE_MIN | 0.15 s | Minimum time the robot holds DONE |

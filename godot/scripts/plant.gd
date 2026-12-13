@@ -27,6 +27,7 @@ const BELT_SPEED := 1.2          # m/s, all belts except the pick zones
 const PICK_SPEED := 2.4          # m/s, pick-zone conveyors run faster to open a gap at the blade
 const BELT_TOP := 0.85
 const BOX_GAP := 0.03
+const INDUCT_GAP := 0.45         # metered gap when a box goes onto the sorter: every box gets its own photo-eye edge
 const SPAWN_INTERVAL := 2.0
 const MAX_BOXES := 80
 const PUSHER_STROKE_TIME := 0.25
@@ -46,11 +47,12 @@ const BELTS := [Track.INDUCT, Track.INFEED, Track.SORTER, Track.LANE1, Track.PIC
 const TRACKS := {
 	Track.INDUCT: {"start": Vector3(-16, 0, 0), "dir": Vector3(1, 0, 0), "length": 5.2, "motor": DO.M_INDUCT, "next": Track.INFEED},
 	Track.INFEED: {"start": Vector3(-10.8, 0, 0), "dir": Vector3(1, 0, 0), "length": 8.8, "motor": DO.M_INFEED, "next": Track.SORTER},
-	Track.SORTER: {"start": Vector3(-2, 0, 0), "dir": Vector3(1, 0, 0), "length": 8.0, "motor": DO.M_SORTER, "next": Track.LANE2},
+	# the sorter runs faster than the infeed so boxes speed up as they come aboard and gaps open
+	Track.SORTER: {"start": Vector3(-2, 0, 0), "dir": Vector3(1, 0, 0), "length": 8.0, "motor": DO.M_SORTER, "next": Track.LANE2, "speed": 1.8},
 	Track.LANE1: {"start": Vector3(3.5, 0, 0.55), "dir": Vector3(0, 0, 1), "length": 5.8, "motor": DO.M_LANE1, "next": Track.PICK1, "gate": 1},
-	Track.PICK1: {"start": Vector3(3.5, 0, 6.35), "dir": Vector3(0, 0, 1), "length": 1.2, "motor": DO.M_LANE1, "next": -1, "speed": PICK_SPEED},
+	Track.PICK1: {"start": Vector3(3.5, 0, 6.35), "dir": Vector3(0, 0, 1), "length": 1.2, "motor": DO.M_LANE1, "next": -1, "speed": PICK_SPEED, "rollers": true},
 	Track.LANE2: {"start": Vector3(6, 0, 0), "dir": Vector3(1, 0, 0), "length": 5.8, "motor": DO.M_LANE2, "next": Track.PICK2, "gate": 2},
-	Track.PICK2: {"start": Vector3(11.8, 0, 0), "dir": Vector3(1, 0, 0), "length": 1.2, "motor": DO.M_LANE2, "next": -1, "speed": PICK_SPEED},
+	Track.PICK2: {"start": Vector3(11.8, 0, 0), "dir": Vector3(1, 0, 0), "length": 1.2, "motor": DO.M_LANE2, "next": -1, "speed": PICK_SPEED, "rollers": true},
 	Track.RECIRC_A: {"start": Vector3(5.0, 0, -0.55), "dir": Vector3(0, 0, -1), "length": 2.05, "motor": DO.M_RECIRC, "next": Track.RECIRC_B},
 	Track.RECIRC_B: {"start": Vector3(5.0, 0, -2.6), "dir": Vector3(-1, 0, 0), "length": 11.0, "motor": DO.M_RECIRC, "next": Track.RECIRC_C},
 	Track.RECIRC_C: {"start": Vector3(-6.0, 0, -2.6), "dir": Vector3(0, 0, 1), "length": 2.0, "motor": DO.M_RECIRC, "next": -1},
@@ -143,6 +145,7 @@ class Box:
 	var push_k := 0.0
 	var merge_from := Vector3.ZERO
 	var merge_k := 1.0
+	var merge_c_s := 0.0     # where the merging box sat on the loop end
 	var node: Node3D
 
 
@@ -177,6 +180,7 @@ var jam_armed := false
 var random_faults := false
 var fleet_paused := false
 var pusher_ext: Array[float] = [0.0, 0.0]
+var pusher_cmd_last: Array[bool] = [false, false]
 var gate_up := {1: true, 2: true}
 var sim_time := 0.0
 var event_log: Array[String] = []
@@ -216,6 +220,8 @@ var _next_status := 0.0
 var _next_snapshot := 0.0
 var soak_len := 0.0
 var soak_saw_suspend := false
+var soak_saw_resume := false
+var soak_saw_abort := false
 var screenshot_path := ""
 var screenshot_after := 8.0
 
@@ -362,14 +368,21 @@ func _move_pushers(dt: float) -> void:
 	for i in PUSHERS.size():
 		var p: Dictionary = PUSHERS[i]
 		var cmd := _out(p.out) and not (i == 0 and pusher_stuck)
+		var stroke_start := cmd and not pusher_cmd_last[i]
+		pusher_cmd_last[i] = cmd
 		pusher_ext[i] = clampf(pusher_ext[i] + (step if cmd else -step), 0.0, 1.0)
-		if pusher_ext[i] > 0.1:
+		if stroke_start:
+			# the plate only takes the one box centred in front of it when the stroke begins
+			var best: Box = null
 			for b in boxes:
-				if b.track == Track.SORTER and absf(b.s - p.s) < 0.45 and not b.stuck:
-					b.track = Track.PUSH
-					b.push_from = _track_pos(Track.SORTER, b.s)
-					b.push_dest = p.dest
-					b.push_k = 0.0
+				if b.track == Track.SORTER and absf(b.s - p.s) < 0.3 and not b.stuck:
+					if best == null or absf(b.s - p.s) < absf(best.s - p.s):
+						best = b
+			if best != null:
+				best.track = Track.PUSH
+				best.push_from = _track_pos(Track.SORTER, best.s)
+				best.push_dest = p.dest
+				best.push_k = 0.0
 		for b in boxes:
 			if b.track == Track.PUSH and b.push_dest == p.dest:
 				b.push_k = maxf(b.push_k, pusher_ext[i])
@@ -417,6 +430,7 @@ func _update_merge(dt: float) -> void:
 	for b in boxes:
 		if b.track == Track.RECIRC_C and b.s >= spec.length - b.length / 2.0 - 0.05:
 			b.merge_from = b.node.position
+			b.merge_c_s = b.s
 			b.merge_k = 0.0
 			b.track = Track.INFEED
 			b.s = MERGE_S
@@ -428,27 +442,42 @@ func _update_merge(dt: float) -> void:
 func _move_boxes(dt: float) -> void:
 	for track in [Track.PICK1, Track.PICK2, Track.LANE1, Track.LANE2, Track.RECIRC_C, Track.RECIRC_B, Track.RECIRC_A, Track.SORTER, Track.INFEED, Track.INDUCT]:
 		# a box the robot has gripped stays an obstacle in the pick zone until it is lifted clear
-		# fixed obstacles that are not riding this belt any more but still physically on it:
-		# a gripped box still being lifted out of the pick zone, a box half-way through a push
-		var on_track := boxes.filter(func(x): return x.track == track or _obstacle_on(x, track))
-		on_track.sort_custom(func(p, q): return p.s > q.s)
+		# entries: [s, length, box riding this belt or null for a fixed obstacle]. Obstacles are
+		# boxes no longer riding the belt but still physically on it (being lifted, pushed, merged).
+		var entries: Array = []
+		for x in boxes:
+			if x.track == track:
+				entries.append([x.s, x.length, x])
+			else:
+				var os := _obstacle_s(x, track)
+				if os < INF:
+					entries.append([os, x.length, null])
+		for po in _plate_obstacles(track):
+			entries.append([po[0], po[1], null])
+		entries.sort_custom(func(p, q): return p[0] > q[0])
 		var running := _motor_running(track)
 		var spec: Dictionary = TRACKS[track]
 		var gated: bool = spec.has("gate") and gate_up[spec.gate]
-		var ahead: Box = null
-		for b: Box in on_track:
-			if running and not b.stuck and b.track == track:
+		var ahead_s := INF
+		var ahead_len := 0.0
+		for e in entries:
+			var b: Box = e[2]
+			if b != null and running and not b.stuck:
 				var target := b.s + _speed(track) * dt
-				if ahead != null:
-					target = minf(target, ahead.s - ahead.length / 2.0 - BOX_GAP - b.length / 2.0)
+				if ahead_s < INF:
+					target = minf(target, ahead_s - ahead_len / 2.0 - BOX_GAP - b.length / 2.0)
 				elif spec.next == -1 or gated:
 					target = minf(target, spec.length - b.length / 2.0)  # end stop or raised blade
 				else:
 					var rear := _rear_on(spec.next)
 					if rear < INF:
-						if _perpendicular(track, spec.next):
-							rear -= 0.45  # at a 90-degree transfer the box ahead must clear this belt's width first
-						target = minf(target, spec.length + rear - BOX_GAP - b.length / 2.0)
+						if _perpendicular(track, spec.next) and rear < 0.45:
+							# 90-degree transfer: the turning box still sits across this belt, so stop
+							# clear of its side (half the widest box + margin) until it has moved off
+							target = minf(target, spec.length - 0.35 - BOX_GAP - b.length / 2.0)
+						else:
+							var g := INDUCT_GAP if spec.next == Track.SORTER else BOX_GAP
+							target = minf(target, spec.length + rear - g - b.length / 2.0)
 				b.s = maxf(b.s, target)
 				if spec.next != -1 and not gated and b.s >= spec.length:
 					var nxt: int = spec.next
@@ -457,13 +486,29 @@ func _move_boxes(dt: float) -> void:
 						b.s -= spec.length
 					else:
 						b.s = spec.length
-			ahead = b
+			ahead_s = b.s if b != null else float(e[0])
+			ahead_len = e[1]
 
 
-func _obstacle_on(x: Box, track: int) -> bool:
+## An extended pusher plate lies across the sorter: [s, length] or [] when retracted.
+func _plate_obstacles(track: int) -> Array:
+	var out: Array = []
+	if track == Track.SORTER:
+		for i in PUSHERS.size():
+			if pusher_ext[i] > 0.3:
+				out.append([float(PUSHERS[i].s), 0.9])
+	return out
+
+
+## Where box x still physically occupies `track` although it no longer rides it, or INF.
+func _obstacle_s(x: Box, track: int) -> float:
 	if x.track == Track.ROBOT and x.pick_lane == track and not _lifted_clear(x):
-		return true
-	return x.track == Track.PUSH and track == Track.SORTER and x.push_k < 0.75
+		return x.s
+	if x.track == Track.PUSH and track == Track.SORTER and x.push_k < 0.9:
+		return x.s
+	if track == Track.RECIRC_C and x.track == Track.INFEED and x.merge_k < 0.85:
+		return x.merge_c_s
+	return INF
 
 
 func _perpendicular(a: int, b: int) -> bool:
@@ -477,9 +522,17 @@ func _lifted_clear(b: Box) -> bool:
 func _rear_on(track: int) -> float:
 	var rear := INF
 	for b in boxes:
-		if b.track == track or _obstacle_on(b, track):
+		if b.track == track:
 			rear = minf(rear, b.s - b.length / 2.0)
+		else:
+			var os := _obstacle_s(b, track)
+			if os < INF:
+				rear = minf(rear, os - b.length / 2.0)
 	return rear
+
+
+func _push_pending(dest: int) -> bool:
+	return boxes.any(func(x): return x.track == Track.PUSH and x.push_dest == dest)
 
 
 func _room_at_entry(track: int, length: float) -> bool:
@@ -687,7 +740,8 @@ func _robot_take_box(n: int):
 	var spec: Dictionary = TRACKS[lane]
 	var best: Box = null
 	for b in boxes:
-		if b.track == lane and not b.stuck and not b.reserved and b.s >= spec.length - b.length / 2.0 - 0.06:
+		# only a box at rest against the end stop: the robot aims where the box will stay
+		if b.track == lane and not b.stuck and not b.reserved and b.s >= spec.length - b.length / 2.0 - 0.005:
 			if best == null or b.s > best.s:
 				best = b
 	if best != null:
@@ -714,7 +768,13 @@ func _robot_place_slot(n: int, index: int):
 	return Transform3D(Basis.IDENTITY, top)
 
 
+var wrong_cart := 0
+
+
 func _robot_placed(n: int, b: Box, index: int) -> void:
+	if (n == 1 and b.kind != IoMap.BoxType.SMALL) or (n == 2 and b.kind == IoMap.BoxType.SMALL):
+		wrong_cart += 1
+		print("WRONG CART box %d kind %d placed on cell %d cart" % [b.id, b.kind, n])
 	var cart: Cart = cells[n]["cart"]
 	if cart == null:
 		_remove_box(b)
@@ -791,6 +851,13 @@ func _exchange_io() -> void:
 		sdi |= 1 << SortDI.DIVERTER2_EXTENDED
 	if not _merge_window_clear():
 		sdi |= 1 << SortDI.PE_MERGE_ZONE
+	# landing-zone sensors: blocked whenever a pushed box would have nowhere to land
+	if not _room_at_entry(Track.RECIRC_A, 0.8) or _push_pending(Track.RECIRC_A):
+		sdi |= 1 << SortDI.PE_RECIRC_ENTRY
+	if not _room_at_entry(Track.LANE1, 0.5) or _push_pending(Track.LANE1):
+		di |= 1 << DI.LANE1_FULL
+	if not _room_at_entry(Track.LANE2, 0.8):
+		di |= 1 << DI.LANE2_FULL
 
 	var cdi := 0
 	for n in cells:
@@ -838,6 +905,8 @@ func _on_ir(ok: bool, values: Array, err: String) -> void:
 			_log("PLC state -> %s" % IoMap.state_name(values[IR.PACKML_STATE]))
 		if values[IR.FIRST_FAULT] != prev_fault and values[IR.FIRST_FAULT] != 0:
 			_log("PLC fault %d: %s" % [values[IR.FIRST_FAULT], IoMap.FAULT_TEXT.get(values[IR.FIRST_FAULT], "?")])
+			if values[IR.FIRST_FAULT] in [200, 201, 202, 203]:
+				_dump_sorter()
 	else:
 		_log("Read failed: " + err)
 
@@ -1121,7 +1190,7 @@ func _build_conveyor(track: int) -> void:
 	root.rotation.y = _track_yaw(track)  # local +X follows the track
 	add_child(root)
 	var w := 0.9
-	var pick := spec.has("speed")
+	var pick := spec.has("rollers")
 	for side in [-1, 1]:
 		Look.box(root, Vector3(length, 0.16, 0.05), Vector3(length / 2.0, BELT_TOP - 0.06, side * (w / 2.0 + 0.03)), mats.frame)
 		Look.cyl(root, 0.012, length, Vector3(length / 2.0, BELT_TOP + 0.12, side * (w / 2.0 + 0.04)), mats.steel, Vector3(0, 0, PI / 2.0), 8)
@@ -1457,7 +1526,16 @@ func _update_visuals(dt: float) -> void:
 		var y := BELT_TOP + b.height / 2.0
 		if b.track == Track.PUSH:
 			var dest_entry := _track_pos(b.push_dest, b.length / 2.0 + 0.02)
-			b.node.position = b.push_from.lerp(dest_entry, b.push_k) + Vector3(0, y, 0)
+			# straight across the belt first; only once clear of it does the box line up with its new belt
+			var across := b.push_from.lerp(dest_entry, b.push_k)
+			var sorter_dir: Vector3 = TRACKS[Track.SORTER].dir
+			var along_k := clampf((b.push_k - 0.8) / 0.2, 0.0, 1.0)
+			var along := (dest_entry - b.push_from).dot(sorter_dir)
+			across -= sorter_dir * along * (b.push_k - along_k)
+			b.node.position = across + Vector3(0, y, 0)
+			# keep its sorter coordinate on its real position: it slides along the belt while being pushed
+			var sorter: Dictionary = TRACKS[Track.SORTER]
+			b.s = (b.node.position - sorter.start).dot(sorter.dir)
 		elif TRACKS.has(b.track):
 			var pos := _track_pos(b.track, b.s) + Vector3(0, y, 0)
 			if b.merge_k < 1.0:
@@ -1527,7 +1605,13 @@ func _box_where(id: int) -> String:
 	for b in boxes:
 		if b.id == id:
 			var p := b.node.global_position
-			return "%s s=%.2f kind=%d at (%.2f,%.2f,%.2f)" % [TRACK_NAMES[b.track], b.s, b.kind, p.x, p.y, p.z]
+			var extra := ""
+			if b.track == Track.ROBOT:
+				for n in cells:
+					var cart: Cart = cells[n]["cart"]
+					if b.pick_lane == CELLS[n].lane and cart != null:
+						extra = " robot%d cart count=%d heights=%s robot_index=%d" % [n, cart.count, str(cart.heights), cells[n]["robot"]._place_index]
+			return "%s s=%.2f kind=%d at (%.2f,%.2f,%.2f)%s" % [TRACK_NAMES[b.track], b.s, b.kind, p.x, p.y, p.z, extra]
 	for node in get_tree().get_nodes_in_group("shipping_box"):
 		if node.get_meta("id") == id:
 			var p: Vector3 = node.global_position
@@ -1580,6 +1664,15 @@ func _obb_overlap(a: Dictionary, b: Dictionary, tol: float) -> bool:
 	return true
 
 
+## Diagnostics for jams: every box on or being pushed off the sorter, and both pushers.
+func _dump_sorter() -> void:
+	print("JAMDUMP pushers ext=%s cmd=%s sorter_running=%s infeed_running=%s" % [str(pusher_ext), str(pusher_cmd_last), _motor_running(Track.SORTER), _motor_running(Track.INFEED)])
+	for b in boxes:
+		if b.track in [Track.SORTER, Track.PUSH, Track.INFEED]:
+			print("JAMDUMP box %d %s push_k=%.2f dest=%d stuck=%s" % [b.id, _box_where(b.id), b.push_k, b.push_dest, b.stuck])
+	print("JAMDUMP room lane1=%s recirc_a=%s lane2=%s" % [_room_at_entry(Track.LANE1, 0.5), _room_at_entry(Track.RECIRC_A, 0.8), _room_at_entry(Track.LANE2, 0.8)])
+
+
 func _print_status() -> void:
 	var ir := plc_ir
 	var cells_txt := ""
@@ -1599,20 +1692,26 @@ func _print_status() -> void:
 
 ## --soak=N: run, take the AMR fleet down for the middle third so lanes and the loop back up, then recover.
 func _soak_step() -> void:
-	if plc_ir[IR.PACKML_STATE] == IoMap.PackML.SUSPENDED:
+	var st: int = plc_ir[IR.PACKML_STATE]
+	if st == IoMap.PackML.SUSPENDED:
 		soak_saw_suspend = true
-	if not fleet_paused and sim_time > soak_len / 3.0 and sim_time < soak_len * 2.0 / 3.0:
+	elif st == IoMap.PackML.EXECUTE and soak_saw_suspend:
+		soak_saw_resume = true
+	elif st == IoMap.PackML.ABORTED and sim_time > 10.0:
+		soak_saw_abort = true
+	if not fleet_paused and sim_time > soak_len * 0.25 and sim_time < soak_len * 0.5:
 		fleet_paused = true
 		_log("SOAK: AMR fleet down, lanes will back up")
-	if fleet_paused and sim_time >= soak_len * 2.0 / 3.0:
+	if fleet_paused and sim_time >= soak_len * 0.5:
 		fleet_paused = false
 		_log("SOAK: AMR fleet back")
 	if sim_time > soak_len:
 		var state: int = plc_ir[IR.PACKML_STATE]
-		var ok: bool = overlap_pairs.is_empty() and state == IoMap.PackML.EXECUTE and plc_ir[IR.RECIRC_COUNT] > 0
-		print("SOAK done: %.0f s, state %s (first fault %d), lane1=%d lane2=%d recirc=%d shipped=%d loaded=%d, suspended seen=%s, boxes %d, overlapping pairs %d, double-release frames %d -> %s" % [
+		# pass: never aborted, suspended during the outage, resumed by itself, no box ever interpenetrated
+		var ok: bool = overlap_pairs.is_empty() and wrong_cart == 0 and not soak_saw_abort and soak_saw_suspend and soak_saw_resume and plc_ir[IR.RECIRC_COUNT] > 0
+		print("SOAK done: %.0f s, state %s (first fault %d), lane1=%d lane2=%d recirc=%d shipped=%d loaded=%d, suspended seen=%s resumed=%s aborted=%s, boxes %d, overlapping pairs %d, double-release frames %d -> %s" % [
 			sim_time, IoMap.state_name(state), plc_ir[IR.FIRST_FAULT], plc_ir[IR.LANE1_COUNT], plc_ir[IR.LANE2_COUNT],
-			plc_ir[IR.RECIRC_COUNT], plc_ir[IR.CARTS_SHIPPED], carts_loaded, soak_saw_suspend, boxes.size(), overlap_pairs.size(),
+			plc_ir[IR.RECIRC_COUNT], plc_ir[IR.CARTS_SHIPPED], carts_loaded, soak_saw_suspend, soak_saw_resume, soak_saw_abort, boxes.size(), overlap_pairs.size(),
 			double_releases, "PASS" if ok else "FAIL"])
 		soak_len = 0.0
 		get_tree().quit(0 if ok else 1)
