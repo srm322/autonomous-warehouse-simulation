@@ -123,7 +123,7 @@ const CELLS := {
 		# dock exchange: drop the full cart, pick up an empty one waiting beside it
 		"drop": Vector3(18.2, 0, 6.3), "pickup": Vector3(18.2, 0, 7.7), "drop_node": "d1", "pickup_node": "p1", "dock_aisle": "k1d",
 		"dock_x": 19.6, "trailer_z": 7.0,
-		"tug_home": Vector3(26.0, 0, 7.0), "trailer_drop": Vector3(24.6, 0, 7.0),
+		"tug_home": Vector3(20.5, 0, 7.0), "trailer_drop": Vector3(23.0, 0, 7.0), "trailer_pool": Vector3(25.5, 0, 7.0),
 		"columns": [Vector2(0, -0.31), Vector2(0, 0.31)],
 		"fence": Rect2(-0.5, 6.1, 5.0, 3.6),
 		"openings": [["n", 3.0, 4.0, "conveyor"], ["s", -0.35, 2.65, "amr"]],
@@ -136,7 +136,7 @@ const CELLS := {
 		"station_nodes": ["s2a", "s2b"], "approach_nodes": ["a2a", "a2b"], "buffer_node": "b2",
 		"drop": Vector3(18.2, 0, -3.6), "pickup": Vector3(18.2, 0, -2.2), "drop_node": "d2", "pickup_node": "p2", "dock_aisle": "k2d",
 		"dock_x": 19.6, "trailer_z": -2.9,
-		"tug_home": Vector3(26.0, 0, -2.9), "trailer_drop": Vector3(24.6, 0, -2.9),
+		"tug_home": Vector3(20.5, 0, -2.9), "trailer_drop": Vector3(23.0, 0, -2.9), "trailer_pool": Vector3(25.5, 0, -2.9),
 		"columns": [Vector2(0, -0.31), Vector2(0, 0.31)],
 		"fence": Rect2(11.2, -3.9, 3.9, 4.65),
 		"openings": [["w", -0.5, 0.5, "conveyor"], ["n", 12.0, 14.95, "amr"]],
@@ -153,15 +153,16 @@ const CELLS := {
 ## around one that has stopped dead. A unit reserves every node of its route before it moves and
 ## releases them behind it, so two units never share a node; units only ever wait at the end of a
 ## route (stations, dock spots, chargers), never in an aisle.
-## Every edge runs along x or z: an AMR drives in under a cart between its corner posts and out the
-## same way, so it can never come at a cart (or a dock spot) on the diagonal.
+## The last edge into any cart spot (station, dock pickup / drop, overflow buffer) runs straight along x
+## or z: an AMR drives in under a cart between its corner posts and out the same way. Across open
+## floor, where there is nothing to drive under, routes may cut diagonally to save distance.
 const NAV := {
-	"a1b": Vector3(0.45, 0, 10.6), "a1a": Vector3(1.9, 0, 10.6),
+	"a1b": Vector3(0.45, 0, 10.6), "a1a": Vector3(1.9, 0, 10.6), "m1": Vector3(6.0, 0, 10.6),
 	"s1b": Vector3(0.45, 0, 7.3), "s1a": Vector3(1.9, 0, 8.75), "j1": Vector3(16.8, 0, 10.6),
 	"k1p": Vector3(16.8, 0, 7.7), "k1d": Vector3(16.8, 0, 6.3), "p1": Vector3(18.2, 0, 7.7), "d1": Vector3(18.2, 0, 6.3),
-	"q1": Vector3(16.8, 0, 4.85), "w5": Vector3(16.0, 0, 4.85), "e5": Vector3(17.0, 0, 4.85), "b1": Vector3(18.2, 0, 4.85),
-	"w4": Vector3(16.0, 0, 3.6), "w3": Vector3(16.0, 0, 2.4), "w2": Vector3(16.0, 0, 1.2), "w1": Vector3(16.0, 0, 0.0), "w0": Vector3(16.0, 0, -1.0),
-	"e4": Vector3(17.0, 0, 3.6), "e3": Vector3(17.0, 0, 2.4), "e2": Vector3(17.0, 0, 1.2), "e1": Vector3(17.0, 0, 0.0), "e0": Vector3(17.0, 0, -1.0),
+	"q1": Vector3(16.8, 0, 4.85), "e5": Vector3(17.0, 0, 4.85), "b1": Vector3(18.2, 0, 4.85),
+	"w4": Vector3(16.0, 0, 3.6), "w3": Vector3(16.0, 0, 2.4), "w2": Vector3(16.0, 0, 1.2), "w1": Vector3(16.0, 0, 0.0),
+	"e4": Vector3(17.0, 0, 3.6), "e3": Vector3(17.0, 0, 2.4), "e2": Vector3(17.0, 0, 1.2), "e1": Vector3(17.0, 0, 0.0),
 	"c4": Vector3(18.2, 0, 3.6), "c3": Vector3(18.2, 0, 2.4), "c2": Vector3(18.2, 0, 1.2), "c1": Vector3(18.2, 0, 0.0),
 	"q0": Vector3(16.8, 0, -1.0),
 	"k2p": Vector3(16.8, 0, -2.2), "k2d": Vector3(16.8, 0, -3.6), "p2": Vector3(18.2, 0, -2.2), "d2": Vector3(18.2, 0, -3.6),
@@ -170,15 +171,15 @@ const NAV := {
 	"s2a": Vector3(12.75, 0, -2.9), "s2b": Vector3(14.2, 0, -1.45),
 }
 ## [a, b] two-way, [a, b, true] one-way a -> b
-const NAV_EDGES := [["a1b", "a1a"], ["a1a", "j1"], ["a1b", "s1b"], ["a1a", "s1a"], ["j1", "k1p"], ["k1p", "k1d"],
+const NAV_EDGES := [["a1b", "a1a"], ["a1a", "m1"], ["m1", "j1"], ["m1", "k1p"], ["a1b", "s1b"], ["a1a", "s1a"], ["j1", "k1p"], ["k1p", "k1d"],
 	["k1p", "p1"], ["k1d", "d1"], ["k1d", "q1"], ["q1", "e5"], ["e5", "b1"],
-	["q1", "w5", true], ["w5", "w4", true], ["w4", "w3", true], ["w3", "w2", true], ["w2", "w1", true], ["w1", "w0", true], ["w0", "q0", true],
-	["q0", "e0", true], ["e0", "e1", true], ["e1", "e2", true], ["e2", "e3", true], ["e3", "e4", true], ["e4", "e5", true],
+	["q1", "w4", true], ["w4", "w3", true], ["w3", "w2", true], ["w2", "w1", true], ["w1", "q0", true],
+	["q0", "e1", true], ["e1", "e2", true], ["e2", "e3", true], ["e3", "e4", true], ["e4", "q1", true],
 	["w1", "e1"], ["w2", "e2"], ["w3", "e3"], ["w4", "e4"],
 	["e1", "c1"], ["e2", "c2"], ["e3", "c3"], ["e4", "c4"],
 	["q0", "k2p"], ["k2p", "k2d"], ["k2p", "p2"], ["k2d", "d2"], ["k2d", "j2"], ["j2", "q2"], ["q2", "b2"],
 	["j2", "a2b"], ["a2b", "a2a"], ["a2a", "s2a"], ["a2b", "s2b"]]
-const SPINE := ["w0", "w1", "w2", "w3", "w4", "w5", "e0", "e1", "e2", "e3", "e4", "e5"]
+const SPINE := ["w1", "w2", "w3", "w4", "e1", "e2", "e3", "e4"]
 const PADS := ["c1", "c2", "c3", "c4"]
 const STATION_NODES := ["s1a", "s1b", "s2a", "s2b"]
 
@@ -1012,8 +1013,12 @@ func _dock_dispatch(n: int) -> void:
 		return
 	var c: Dictionary = cells[n]
 	var tug = c["tug"]
-	if tug.idle() and c["drop"] != null and c["pickup"] == null and not c["tug_job"] and _drop_spot_clear(n):
+	if not tug.idle() or c["tug_job"]:
+		return
+	if c["drop"] != null and _drop_spot_clear(n):
 		_start_tug_job(n)
+	elif c["pickup"] == null and not c["pickup_claimed"] and not c["pool"].is_empty():
+		_start_tug_restock(n)
 
 
 func _fleet_jobs() -> Array:
@@ -1306,9 +1311,39 @@ func _start_tug_job(n: int) -> void:
 	tug.lower(func(_node): _unload_in_trailer(cart, n))
 	tug.wait(UNLOAD_TIME, "unloading in the trailer")
 	tug.lift(cart.node)
-	tug.move([Vector3(dx, 0, tz), Vector3(dx, 0, pickup.z), pickup], "bringing the empty cart back")
+	# empty cart: straight out to the pickup spot if it is free, else to the spare spot at the back
+	tug.call_fn(func():
+		if c["pickup"] == null and not c["pickup_claimed"] and c["pool"].is_empty():
+			tug.move([Vector3(dx, 0, tz), Vector3(dx, 0, pickup.z), pickup], "bringing the empty cart back")
+			tug.lower(func(_node):
+				c["pickup"] = cart
+				c["tug_job"] = false)
+			tug.move([Vector3(dx, 0, pickup.z), Vector3(dx, 0, tz), spec.tug_home], "back in the trailer")
+		else:
+			tug.move([spec.trailer_pool], "parking the empty cart as a spare")
+			tug.lower(func(_node):
+				c["pool"].append(cart)
+				c["tug_job"] = false)
+			tug.move([spec.tug_home], "back in the trailer"))
+
+
+## The dock's pickup spot is empty: bring out the spare empty cart from the back of the trailer.
+func _start_tug_restock(n: int) -> void:
+	var c: Dictionary = cells[n]
+	var spec: Dictionary = CELLS[n]
+	var tug = c["tug"]
+	var cart: Cart = c["pool"][0]
+	var pickup: Vector3 = spec.pickup
+	var dx: float = spec.dock_x
+	var tz: float = spec.trailer_z
+	c["tug_job"] = true
+	c["pickup_claimed"] = true
+	tug.move([spec.trailer_pool], "fetching the spare empty cart")
+	tug.lift(cart.node, func(): c["pool"].erase(cart))
+	tug.move([Vector3(dx, 0, tz), Vector3(dx, 0, pickup.z), pickup], "spare empty cart to the pickup spot")
 	tug.lower(func(_node):
 		c["pickup"] = cart
+		c["pickup_claimed"] = false
 		c["tug_job"] = false)
 	tug.move([Vector3(dx, 0, pickup.z), Vector3(dx, 0, tz), spec.tug_home], "back in the trailer")
 
@@ -2281,6 +2316,7 @@ func _build_cell(n: int) -> void:
 		"drop": null, "pickup": _make_cart(spec.pickup), "tug_job": false, "gate_closed": true, "gate_pivot": null, "gate_sign": 1.0,
 		"incoming": [false, false], "outgoing": [false, false], "drop_claimed": false, "pickup_claimed": false,
 		"buffer": null, "buffer_claimed": false, "breakdown_pending": false,
+		"pool": [_make_cart(spec.trailer_pool)],
 	}
 	cells[n] = c
 	_build_fence(n, c)
@@ -2772,9 +2808,11 @@ func _print_status() -> void:
 ##   48 %  an AMR stops dead in the charger lanes (the others route round it, remote reset)
 ##   55 %  an AMR at cell 2 reports a fault
 ## Pass: never aborted, every repair done, carts still shipping in the last stretch, line running
-## at the end, no box interpenetrated and no two AMRs touched.
+## (in Execute) at least 60 % of the last quarter, no box interpenetrated and no two AMRs touched.
 var soak_events := {}
 var soak_shipped_mid := -1
+var soak_exec_late := 0.0
+var soak_time_late := 0.0
 
 
 func _soak_event(key: String, at: float) -> bool:
@@ -2808,17 +2846,23 @@ func _soak_step() -> void:
 		fail_amr(2)
 	if soak_shipped_mid < 0 and sim_time > soak_len * 0.75:
 		soak_shipped_mid = plc_ir[IR.CARTS_SHIPPED]
+	if sim_time > soak_len * 0.75:
+		var step := get_physics_process_delta_time()
+		soak_time_late += step
+		if st == IoMap.PackML.EXECUTE:
+			soak_exec_late += step
 	soak_banner = "STRESS TEST  %.0f s left   AMR faults %d  robot/PS repairs %d  detours %d  overlaps %d  AMR clashes %d  wrong carts %d  mismatches %d  aborted %s" % [
 		soak_len - sim_time, fleet_failures, repairs_done, fleet_detours, overlap_pairs.size(), amr_clashes.size(), wrong_cart, cart_mismatch, soak_saw_abort]
 	if sim_time > soak_len:
 		var state: int = plc_ir[IR.PACKML_STATE]
 		var shipped_late: int = plc_ir[IR.CARTS_SHIPPED] - soak_shipped_mid
 		var ok: bool = (overlap_pairs.is_empty() and amr_clashes.is_empty() and wrong_cart == 0 and cart_mismatch == 0
-			and not soak_saw_abort and repairs_done >= 2 and techs.is_empty() and shipped_late > 0 and state == IoMap.PackML.EXECUTE)
-		print("SOAK done: %.0f s, state %s (first fault %d), lane1=%d lane2=%d except=%d shipped=%d loaded=%d, AMR faults=%d repairs=%d detours=%d shipped_last_quarter=%d, ps back=%d out=%d, suspended seen=%s aborted=%s, boxes %d, overlapping pairs %d, AMR clashes %d -> %s" % [
+			and not soak_saw_abort and repairs_done >= 2 and techs.is_empty() and shipped_late > 0
+			and soak_exec_late >= 0.6 * soak_time_late)
+		print("SOAK done: %.0f s, state %s (first fault %d), lane1=%d lane2=%d except=%d shipped=%d loaded=%d, AMR faults=%d repairs=%d detours=%d shipped_last_quarter=%d running_last_quarter=%d%%, ps back=%d out=%d, suspended seen=%s aborted=%s, boxes %d, overlapping pairs %d, AMR clashes %d -> %s" % [
 			sim_time, IoMap.state_name(state), plc_ir[IR.FIRST_FAULT], plc_ir[IR.LANE1_COUNT], plc_ir[IR.LANE2_COUNT],
 			plc_ir[IR.EXCEPT_COUNT], plc_ir[IR.CARTS_SHIPPED], carts_loaded, fleet_failures, repairs_done, fleet_detours, shipped_late,
-			ps_returned, ps_rejected, soak_saw_suspend, soak_saw_abort, boxes.size(), overlap_pairs.size(), amr_clashes.size(), "PASS" if ok else "FAIL"])
+			int(100.0 * soak_exec_late / maxf(soak_time_late, 0.001)), ps_returned, ps_rejected, soak_saw_suspend, soak_saw_abort, boxes.size(), overlap_pairs.size(), amr_clashes.size(), "PASS" if ok else "FAIL"])
 		if not ok:
 			_dump_line_state()
 		soak_len = 0.0
