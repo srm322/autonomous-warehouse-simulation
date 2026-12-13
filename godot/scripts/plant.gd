@@ -27,7 +27,8 @@ const SortDI := IoMap.SortDI
 const BELT_SPEED := 1.2          # m/s, all belts except the pick zones
 const BELT_TOP := 0.85
 const BOX_GAP := 0.03
-const INDUCT_GAP := 0.45         # metered gap when a box goes onto the sorter: every box gets its own photo-eye edge
+const INDUCT_GAP := 1.8          # metering belt releases boxes this far apart onto the sorter: room for a pusher
+                                 # to stroke and retract (0.85 s at 1.8 m/s) before the next box reaches it
 const SPAWN_INTERVAL := 2.5      # 24 boxes/min: ~60-70 % of what the two robot cells can palletize
 const MAX_BOXES := 80
 const PUSHER_STROKE_TIME := 0.25
@@ -58,13 +59,16 @@ const BAT_DRAIN_IDLE := 0.05     # %/s standing
 const BAT_CHARGE := 1.0          # %/s on a charger
 const CONTRAFLOW_COST := 8.0     # route cost factor for running against a one-way lane (detours only)
 
-enum Track { INDUCT, INFEED, SORTER, LANE1, PICK1, LANE2, PICK2, EXCEPT, PS_OUT, PS_RET, PS_MERGE, PS_ST1, PS_ST2, PS_ST3, PUSH, XFER, ROBOT, DROPPED }
-const TRACK_NAMES := ["induct", "infeed", "sorter", "lane1", "pick1", "lane2", "pick2", "except", "ps_out", "ps_ret", "ps_merge", "ps_st1", "ps_st2", "ps_st3", "push", "xfer", "robot", "dropped"]
-const BELTS := [Track.INDUCT, Track.INFEED, Track.SORTER, Track.LANE1, Track.PICK1, Track.LANE2, Track.PICK2, Track.EXCEPT, Track.PS_OUT, Track.PS_RET, Track.PS_MERGE, Track.PS_ST1, Track.PS_ST2, Track.PS_ST3]
+enum Track { INDUCT, INFEED, SORTER, LANE1, PICK1, LANE2, PICK2, EXCEPT, PS_OUT, PS_RET, PS_MERGE, PS_ST1, PS_ST2, PS_ST3, METER, PUSH, XFER, ROBOT, DROPPED }
+const TRACK_NAMES := ["induct", "infeed", "sorter", "lane1", "pick1", "lane2", "pick2", "except", "ps_out", "ps_ret", "ps_merge", "ps_st1", "ps_st2", "ps_st3", "meter", "push", "xfer", "robot", "dropped"]
+const BELTS := [Track.INDUCT, Track.INFEED, Track.METER, Track.SORTER, Track.LANE1, Track.PICK1, Track.LANE2, Track.PICK2, Track.EXCEPT, Track.PS_OUT, Track.PS_RET, Track.PS_MERGE, Track.PS_ST1, Track.PS_ST2, Track.PS_ST3]
 const PS_TRACKS := [Track.PS_ST1, Track.PS_ST2, Track.PS_ST3]
 const TRACKS := {
 	Track.INDUCT: {"start": Vector3(-16, 0, 0), "dir": Vector3(1, 0, 0), "length": 5.2, "motor": DO.M_INDUCT, "next": Track.INFEED, "rollers": true},
-	Track.INFEED: {"start": Vector3(-10.8, 0, 0), "dir": Vector3(1, 0, 0), "length": 8.8, "motor": DO.M_INFEED, "next": Track.SORTER, "rollers": true},
+	Track.INFEED: {"start": Vector3(-10.8, 0, 0), "dir": Vector3(1, 0, 0), "length": 7.6, "motor": DO.M_INFEED, "next": Track.METER, "rollers": true},
+	# metering belt: holds the front box until the one ahead on the sorter is INDUCT_GAP clear, then
+	# releases it (its own drive, part of the infeed; the belt visibly stops while it holds)
+	Track.METER: {"start": Vector3(-3.2, 0, 0), "dir": Vector3(1, 0, 0), "length": 1.2, "motor": DO.M_INFEED, "next": Track.SORTER},
 	# the sorter runs faster than the infeed so boxes speed up as they come aboard and gaps open
 	Track.SORTER: {"start": Vector3(-2, 0, 0), "dir": Vector3(1, 0, 0), "length": 8.0, "motor": DO.M_SORTER, "next": Track.LANE2, "speed": 1.8},
 	Track.LANE1: {"start": Vector3(3.5, 0, 0.55), "dir": Vector3(0, 0, 1), "length": 5.8, "motor": DO.M_LANE1, "next": Track.PICK1, "rollers": true},
@@ -447,7 +451,24 @@ func _motor_running(track: int) -> bool:
 		return false
 	if track in TRACKS and TRACKS[track].motor == -1:
 		return true  # building conveyor outside this line's PLC (problem-solve outbound)
+	if track == Track.METER:
+		return _out(DO.M_INFEED) and not ol_infeed and not _meter_holding()
 	return _out(TRACKS[track].motor)
+
+
+## The metering belt stops with its front box at the release point until the sorter is running
+## and the box ahead on the sorter is INDUCT_GAP clear of the sorter's start.
+func _meter_holding() -> bool:
+	var spec: Dictionary = TRACKS[Track.METER]
+	var front: Box = null
+	for b in boxes:
+		if b.track == Track.METER and (front == null or b.s > front.s):
+			front = b
+	if front == null or front.s + front.length / 2.0 < spec.length - 0.02:
+		return false
+	if not _motor_running(Track.SORTER):
+		return true
+	return _rear_on(Track.SORTER) < INDUCT_GAP
 
 
 func _random_faults(dt: float) -> void:
@@ -498,7 +519,7 @@ func _move_pushers(dt: float) -> void:
 # ------------------------------------------------------------------ belts
 func _move_boxes(dt: float) -> void:
 	_step_transfers(dt)
-	for track in [Track.PS_OUT, Track.PS_MERGE, Track.PS_RET, Track.PICK1, Track.PICK2, Track.LANE1, Track.LANE2, Track.EXCEPT, Track.SORTER, Track.INFEED, Track.INDUCT]:
+	for track in [Track.PS_OUT, Track.PS_MERGE, Track.PS_RET, Track.PICK1, Track.PICK2, Track.LANE1, Track.LANE2, Track.EXCEPT, Track.SORTER, Track.METER, Track.INFEED, Track.INDUCT]:
 		# a box the robot has gripped stays an obstacle in the pick zone until it is lifted clear
 		# entries: [s, length, box riding this belt or null for a fixed obstacle]. Obstacles are
 		# boxes no longer riding the belt but still physically on it (being lifted or pushed).

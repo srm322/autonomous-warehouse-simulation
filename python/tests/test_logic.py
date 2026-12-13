@@ -515,13 +515,13 @@ def test_pusher2_without_feedback_faults(plant):
     assert plant.ir[IR.FIRST_FAULT] == Fault.DIVERTER2_FB
 
 
-def test_sorter_pauses_while_a_pusher_is_out(plant):
+def test_sorter_keeps_running_through_a_pusher_stroke(plant):
     plant.run_to_execute()
     scan_box(plant, BoxType.SMALL)
     plant.set(DI.PE_DIVERTER, True)
     plant.step()
     assert plant.out(DO.DIVERTER_EXTEND)
-    assert not plant.out(DO.M_SORTER) and plant.out(DO.M_INFEED)
+    assert plant.out(DO.M_SORTER) and plant.out(DO.M_INFEED), "boxes are metered apart: no stop for a push"
     plant.set(DI.DIVERTER_EXTENDED, True)
     plant.set(DI.PE_DIVERTER, False)
     plant.step(0.7)

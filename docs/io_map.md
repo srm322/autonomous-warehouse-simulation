@@ -147,7 +147,7 @@ Bits 0-7 are cell 1 (lane 1), bits 8-15 the same signals for cell 2 (lane 2).
 | Bit | Name | Type | Direction | Meaning |
 |---|---|---|---|---|
 | IR0.0 | M_INFEED | BOOL | PLC → Plant | Run infeed conveyor (keeps running during a sorter hold and accumulates) |
-| IR0.1 | M_SORTER | BOOL | PLC → Plant | Run sorter conveyor (paused while a box is held or a pusher is out) |
+| IR0.1 | M_SORTER | BOOL | PLC → Plant | Run sorter conveyor (stopped only while a box is held for its destination) |
 | IR0.2 | M_LANE1 | BOOL | PLC → Plant | Run lane 1 accumulation conveyor and its pick zone |
 | IR0.3 | M_LANE2 | BOOL | PLC → Plant | Run lane 2 accumulation conveyor and its pick zone |
 | IR0.4 | DIVERTER_EXTEND | BOOL | PLC → Plant | Extend pusher 1 (box into lane 1) |
@@ -193,9 +193,11 @@ PackML state numbers (ISA-TR88.00.02). Only these six are used.
 ## Sorting rules
 
 - The scanner pushes `BOX_TYPE` onto queue 1 on the rising edge of `PE_SCANNER`.
-  Tracking depends on every box giving its own photo-eye edge, so the plant
-  meters boxes onto the sorter with at least a 0.45 m gap, and the sorter runs
-  faster (1.8 m/s) than the infeed (1.2 m/s).
+  Tracking depends on every box giving its own photo-eye edge, and the pushers
+  fire on a moving belt, so a metering belt at the end of the infeed releases
+  boxes onto the sorter at least 1.8 m apart: enough for a pusher to stroke and
+  retract (0.85 s at 1.8 m/s) before the next box reaches it. The metering belt
+  stops while it holds a box for the gap.
 - Tracking window: an entry is only taken by an eye once the sorter has moved
   long enough for its box to get there (1.2 s scanner to pusher 1, 0.4 s pusher 1
   to pusher 2; nominal 2.1 s and 0.8 s). A box arriving with no entry that old is
@@ -221,9 +223,9 @@ PackML state numbers (ISA-TR88.00.02). Only these six are used.
   rolls on to lane 2 (held only if lane 2 filled up after the decision); a
   no-read (or anything unexpected) is pushed onto the exception lane as soon as
   `PE_EXCEPT_ENTRY` is clear.
-- While a box is held, or for the 0.6 s a pusher is out, the sorter is stopped;
-  the infeed keeps running and accumulates. So boxes on the sorter never close
-  up nose to tail.
+- The sorter keeps running while the pushers stroke. While a box is held at a
+  pusher for its destination, the sorter is stopped and the infeed accumulates
+  behind the metering belt.
 - If a hold lasts 2 s the line goes Suspended (fault 303): only the induct
   stops. When the sorter has flowed again for 3 s, the horn sounds for 2 s and
   the line resumes.

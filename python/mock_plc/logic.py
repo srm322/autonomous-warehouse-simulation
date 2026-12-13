@@ -415,10 +415,10 @@ class LineController:
         stop = get_bit(di, DI.PB_STOP)
 
         sort_running = self.state in (PackML.EXECUTE, PackML.SUSPENDED)
-        # the sorter pauses while a box is held for its destination or a pusher is out,
-        # so boxes never close up nose to tail; the infeed keeps running and accumulates
-        sorter_moving = (sort_running and self.hold is None
-                         and not self.pusher1.extending and not self.pusher2.extending)
+        # the sorter keeps running through pusher strokes (boxes are metered far enough apart
+        # for a stroke and retract between them); it only stops while a box is held because
+        # its destination has no room, and the infeed accumulates behind it
+        sorter_moving = sort_running and self.hold is None
 
         # ---- abort-class faults (cell faults are handled per cell in _update_cells)
         for fault in self._abort_conditions(di, now):
@@ -596,8 +596,7 @@ class LineController:
 
         # ---- Outputs -------------------------------------------------
         restart_warning = self.state == PackML.SUSPENDED and self._unsuspend_since is not None
-        sorter_moving = (sort_running and self.hold is None
-                         and not self.pusher1.extending and not self.pusher2.extending)
+        sorter_moving = sort_running and self.hold is None
         self._outputs = pack_bits(
             {
                 DO.M_INDUCT: running,
