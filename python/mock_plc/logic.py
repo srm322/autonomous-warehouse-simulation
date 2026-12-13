@@ -41,6 +41,8 @@ from .io_map import (
     SELF_CLEARING,
     START_WARN_TIME,
     SUSPEND_FAULTS,
+    LANE2_IN_FLIGHT,
+    LANE2_SLOTS,
     THROTTLE_CYCLE,
     THROTTLE_ON,
     TRACK_MIN_1,
@@ -527,7 +529,8 @@ class LineController:
         running = self.state == PackML.EXECUTE
         sort_running = self.state in (PackML.EXECUTE, PackML.SUSPENDED)
         lane1_room = not get_bit(di, DI.PE_LANE1)
-        lane2_room = not get_bit(di, DI.PE_LANE2) and self._lane2_transit == 0
+        lane2_room = (not get_bit(di, DI.PE_LANE2) and self._lane2_transit < LANE2_IN_FLIGHT
+                      and self.cells[2].queued + self._lane2_transit < LANE2_SLOTS)
         except_room = not get_bit(sdi, SortDI.PE_EXCEPT_ENTRY)
 
         # ---- Sort tracking and routing ------------------------------------

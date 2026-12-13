@@ -1092,6 +1092,30 @@ func _fleet_assign() -> void:
 		if best_rec == null:
 			break
 		_start_job(best_rec, best_job)
+	# pre-position: a cart one box from full with no unit under it gets the nearest free charged unit,
+	# which parks under it so the swap starts the moment the PLC asks for it
+	for n in cells:
+		var spec: Dictionary = CELLS[n]
+		for st in 2:
+			var cart = cells[n]["carts"][st]
+			var node: String = spec.station_nodes[st]
+			if cart == null or cells[n]["outgoing"][st] or cart.count < spec.capacity - 1 or node_owner.get(node) != null:
+				continue
+			if fleet.any(func(r): return r.get("prepos", "") == node):
+				continue
+			var best = null
+			var best_d := INF
+			for rec in fleet:
+				if _unit_available(rec) and rec.battery >= BAT_READY and rec.get("prepos", "") == "":
+					var d := _nav_dist(rec.node, node, rec)
+					if d < best_d:
+						best = rec
+						best_d = d
+			if best != null:
+				best.prepos = node
+				_log("%s: cart %s at cell %d nearly full, moving under it" % [best.name, "AB"[st], n])
+				_go(best, node, "waiting under the nearly full cart %s, cell %d" % ["AB"[st], n])
+				best.unit.call_fn(func(): best.prepos = "")
 	# free units: a charged one stays parked under the cart it delivered (it will usually be the one
 	# that takes that cart to the dock when it is full); anything else, or a low battery, goes to charge
 	for rec in fleet:

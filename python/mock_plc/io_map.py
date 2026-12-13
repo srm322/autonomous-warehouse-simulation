@@ -224,6 +224,10 @@ TRACK_MIN_1 = 1.2
 # induct runs THROTTLE_ON seconds out of every THROTTLE_CYCLE instead of running flat out into a
 # blocked sorter and suspending.
 THROTTLE_CYCLE = 6.0
+# Boxes rolling on towards lane 2 at once: they are metered 1.8 m apart on a moving sorter, so two can
+# be in flight, as long as lane 2 has queue room for both (LANE2_SLOTS boxes fit before the landing zone)
+LANE2_IN_FLIGHT = 2
+LANE2_SLOTS = 6
 THROTTLE_ON = 3.0
 TRACK_MIN_2 = 0.4
 CART_CAPACITY = {1: 6, 2: 6}  # both cells stack the same 2-per-layer pattern and take either size

@@ -439,18 +439,36 @@ def test_box_committed_to_lane2_waits_at_pusher2(plant):
     assert plant.out(DO.M_SORTER)
 
 
-def test_only_one_box_in_transit_to_lane2(plant):
+def test_two_boxes_in_flight_to_lane2_then_a_third_waits(plant):
+    """Metered boxes on a moving sorter: two may roll on towards lane 2 at once; a third waits for
+    the first to arrive, so a lane that fills up never has boxes stuck at the sorter's end."""
     plant.run_to_execute()
-    plant.set(DI.PE_LANE1, True)       # no overflow possible: both must go to lane 2
-    for _ in range(2):
+    plant.set(DI.PE_LANE1, True)       # no overflow possible: all must go to lane 2
+    for _ in range(3):
         scan_box(plant, BoxType.LARGE)
     pusher1(plant)
     pusher2(plant)                       # first goes on
-    plant.set(DI.PE_DIVERTER, True)      # second reaches pusher 1: lane 2 slot taken, lane 1 full
+    plant.step(TRACK_MIN_1)
+    pusher1(plant)
+    pusher2(plant)                       # second goes on too, no hold
+    assert plant.plc._lane2_transit == 2
+    plant.step(TRACK_MIN_1)
+    plant.set(DI.PE_DIVERTER, True)      # third reaches pusher 1: two already in flight, lane 1 full
     plant.step(0.5)
-    assert not plant.out(DO.M_SORTER), "second waits while the first is still on its way"
-    plant.pass_box(DI.PE_LANE2)    # first arrives
-    assert plant.out(DO.M_SORTER), "second released on towards lane 2"
+    assert not plant.out(DO.M_SORTER), "third waits while two are still on their way"
+    plant.pass_box(DI.PE_LANE2)          # first arrives
+    assert plant.out(DO.M_SORTER), "third released on towards lane 2"
+
+
+def test_lane2_queue_room_limits_boxes_in_flight(plant):
+    plant.run_to_execute()
+    plant.set(DI.PE_LANE1, True)
+    for _ in range(6):                   # lane 2 already holds six boxes
+        plant.pass_box(DI.PE_LANE2, 0.05)
+    scan_box(plant, BoxType.LARGE)
+    plant.set(DI.PE_DIVERTER, True)
+    plant.step(0.5)
+    assert not plant.out(DO.M_SORTER), "no queue room in lane 2: the box waits at pusher 1"
 
 
 def test_long_hold_suspends_induct_and_resumes(plant):

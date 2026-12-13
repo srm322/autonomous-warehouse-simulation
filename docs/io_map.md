@@ -214,7 +214,9 @@ PackML state numbers (ISA-TR88.00.02). Only these six are used.
   no room at its landing zone the other lane is used, and the box is held in
   front of the pusher only if neither has room. "Lane 1" means a 0.6 s push;
   "lane 2" means it rolls on and is added to queue 2. Lane 2 has room when
-  `PE_LANE2` is clear and no box already sent there is still in transit. Type 0
+  `PE_LANE2` is clear, fewer than 2 boxes are already rolling on towards it,
+  and its queue (boxes counted in, not yet placed, plus those in flight) is
+  under 6. Type 0
   or an empty queue counts as a no-read and goes to queue 2 for the exception
   lane.
 - A lane's queue count resets to 0 if its lane and pick eyes have both been
